@@ -77,6 +77,7 @@ export function App() {
     resumeAudio,
     seekBy,
     skipChunk,
+    seekTo,
     armBackgroundPlayback,
     releaseBackgroundArm,
   } = useAudioPlayback({ token });
@@ -91,46 +92,45 @@ export function App() {
     stopTask();
   };
 
-  const lastSpokenMsgIdRef = useRef<string | null>(
-    localStorage.getItem('eidos_last_spoken_msg_id')
-  );
+  const lastSpokenMsgIdRef = useRef<string | null>(null);
   const initialLoadedRef = useRef<boolean>(false);
+
+  // When switching conversations, reset so history of new conversation is seeded
+  useEffect(() => {
+    initialLoadedRef.current = false;
+    lastSpokenMsgIdRef.current = null;
+  }, [conversationId]);
 
   // Auto-read finished assistant responses if autoSpeak is enabled
   useEffect(() => {
     if (messages.length === 0) return;
-    const lastMsg = messages[messages.length - 1];
 
     // On initial mount or when first loading history, seed the last spoken message ref
     // so whatever past response is sitting in chat history is NEVER auto-read on open.
     if (!initialLoadedRef.current) {
       initialLoadedRef.current = true;
-      if (lastMsg && lastMsg.role === 'assistant') {
-        lastSpokenMsgIdRef.current = lastMsg.id;
-        localStorage.setItem('eidos_last_spoken_msg_id', lastMsg.id);
+      const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
+      if (lastAssistant) {
+        lastSpokenMsgIdRef.current = lastAssistant.id;
       }
       return;
     }
 
     if (!autoSpeak) return;
 
-    // Do not auto-speak past/historical messages loaded on connect or reconnect
-    if (lastMsg.isHistorical) return;
+    // Find the latest assistant message
+    const latestAssistant = [...messages].reverse().find(
+      (m) => m.role === 'assistant'
+    );
+    if (!latestAssistant) return;
+    if (latestAssistant.isHistorical) return;
+    if (latestAssistant.streaming) return;
+    if (!latestAssistant.content.trim()) return;
+    if (lastSpokenMsgIdRef.current === latestAssistant.id) return;
 
-    // If this exact message is already playing, do not interrupt it
-    if (isPlaying && playingMessageId === lastMsg.id) return;
-
-    if (
-      lastMsg.role === 'assistant' &&
-      !lastMsg.streaming &&
-      lastMsg.content.trim() &&
-      lastSpokenMsgIdRef.current !== lastMsg.id
-    ) {
-      lastSpokenMsgIdRef.current = lastMsg.id;
-      localStorage.setItem('eidos_last_spoken_msg_id', lastMsg.id);
-      playText(lastMsg.content, lastMsg.id);
-    }
-  }, [messages, autoSpeak, isPlaying, playingMessageId, playText]);
+    lastSpokenMsgIdRef.current = latestAssistant.id;
+    playText(latestAssistant.content, latestAssistant.id);
+  }, [messages, autoSpeak, playText]);
 
   const thisChatBusy = Boolean(conversationId && runningConversationIds.includes(conversationId));
   const globalBusy = ['thinking', 'executing', 'perceiving'].includes(agentState.toLowerCase());
@@ -264,6 +264,7 @@ export function App() {
         onStopAudio={stopAudio}
         onSeekBy={seekBy}
         onSkipChunk={skipChunk}
+        onSeekTo={seekTo}
       />
 
       {/* Bottom Tab Navigation Bar */}

@@ -11,7 +11,20 @@ _PATH_TOKEN_RE = re.compile(
     r"""(?:^|[\s'"=<>(])(~(?:/[^\s'"`;|&<>$()\\]+)?|/(?:[^\s'"`;|&<>$()\\]+))"""
 )
 
-_HOST_SAFE_PREFIXES = ("/dev/", "/proc/", "/sys/")
+_HOST_SAFE_PREFIXES = (
+    "/dev/",
+    "/proc/",
+    "/sys/",
+    "/tmp/",
+    "/var/tmp/",
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/lib/",
+    "/lib64/",
+    "/etc/",
+    "/opt/",
+)
 
 
 def path_under_root(path: str, roots: List[str]) -> bool:
@@ -33,7 +46,7 @@ def command_references_outside_roots(command: str, roots: List[str]) -> bool:
         if not token:
             continue
         expanded = os.path.abspath(os.path.expanduser(token))
-        if any(expanded.startswith(prefix) for prefix in _HOST_SAFE_PREFIXES):
+        if any(expanded == prefix.rstrip("/") or expanded.startswith(prefix) for prefix in _HOST_SAFE_PREFIXES):
             continue
         if os.path.isabs(expanded) or token.startswith("~"):
             if not path_under_root(expanded, roots):

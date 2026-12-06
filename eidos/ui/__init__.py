@@ -8,6 +8,7 @@ from eidos.ui.dialogs import ConfirmationDialog, prompt_confirmation_gui
 from eidos.ui.hud import HUDOverlay
 from eidos.ui.pill import StatusPill
 from eidos.ui.settings_dialog import SettingsDialog
+from eidos.ui.shared_files import ArtifactPreviewDialog, SharedFilesPulloutWidget
 from eidos.ui.styles import GLOBAL_TOOLTIP_STYLE, apply_global_styles
 
 __all__ = [
@@ -22,6 +23,8 @@ __all__ = [
     "AllowlistManagerDialog",
     "ConversationsDialog",
     "SettingsDialog",
+    "SharedFilesPulloutWidget",
+    "ArtifactPreviewDialog",
     "UIController",
     "GLOBAL_TOOLTIP_STYLE",
     "apply_global_styles",

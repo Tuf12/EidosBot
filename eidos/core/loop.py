@@ -155,6 +155,10 @@ class AgentLoop:
         if self.conversation_store:
             self.active_conversation_id = self.conversation_store.get_or_create_active_conversation_id()
 
+        # Shared file registry for artifacts (desktop pill & web gateway)
+        from eidos.gateway.files import SharedFileRegistry
+        self.file_share = SharedFileRegistry()
+
         self.windows = WindowDetector()
 
         # Integrations
@@ -2914,10 +2918,9 @@ PRIMARY JOB: {job_name} ({job_id})
                 return {"success": False, "error": f"Denied by safety policy: {reason}"}, False
             sharer = getattr(self, "file_share", None)
             if sharer is None or not hasattr(sharer, "register"):
-                return {
-                    "success": False,
-                    "error": "The web gateway is not running, so this file cannot be sent to the web app.",
-                }, False
+                from eidos.gateway.files import SharedFileRegistry
+                self.file_share = SharedFileRegistry()
+                sharer = self.file_share
             try:
                 rec = sharer.register(
                     path,
@@ -2933,7 +2936,7 @@ PRIMARY JOB: {job_name} ({job_id})
                 "id": rec.get("id"),
                 "name": rec.get("name"),
                 "path": rec.get("path"),
-                "message": "The file is now in the web app for the user to view and download.",
+                "message": "The file is now available in the desktop pill and web app for the user to view, open, and download.",
             }, False
 
         if name == "download_file":

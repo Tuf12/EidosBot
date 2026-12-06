@@ -26,6 +26,7 @@ interface AudioPlayerBarProps {
   onStopAudio?: () => void;
   onSeekBy?: (seconds: number) => void;
   onSkipChunk?: (direction: -1 | 1) => void;
+  onSeekTo?: (seconds: number) => void;
 }
 
 const formatClock = (seconds: number) => {
@@ -48,6 +49,7 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
   onStopAudio,
   onSeekBy,
   onSkipChunk,
+  onSeekTo,
 }) => {
   const [isPlayerCollapsed, setIsPlayerCollapsed] = useState<boolean>(() => {
     return localStorage.getItem('eidos_audio_player_collapsed') === 'true';
@@ -73,9 +75,20 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
     <div className="px-3 pt-2 pb-1 bg-[#1e1f29] border-t border-[#44475a] shrink-0 z-30">
       <div className="rounded-xl border border-[#44475a] bg-[#282a36] overflow-hidden shadow-lg animate-fadeIn">
         {/* Top slim progress bar indicator (active in both collapsed and expanded states) */}
-        <div className="h-1 bg-[#44475a]/50 w-full overflow-hidden">
+        <div
+          className={`h-1.5 bg-[#44475a]/50 w-full overflow-hidden transition-all ${
+            duration > 0 && onSeekTo ? 'cursor-pointer hover:h-2' : ''
+          }`}
+          title={duration > 0 && onSeekTo ? 'Click to jump to position' : undefined}
+          onClick={(e) => {
+            if (!duration || duration <= 0 || !onSeekTo) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+            onSeekTo(ratio * duration);
+          }}
+        >
           <div
-            className="h-full bg-[#bd93f9] transition-all duration-200"
+            className="h-full bg-[#bd93f9] transition-all duration-100"
             style={{ width: `${duration > 0 ? Math.min(100, (position / duration) * 100) : 0}%` }}
           />
         </div>
@@ -168,6 +181,25 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
                   <ChevronDown className="w-4 h-4" />
                 </button>
               </div>
+            </div>
+
+            {/* Interactive Scrubber Track */}
+            <div
+              className={`relative w-full h-2 bg-[#44475a]/60 rounded-full transition-all ${
+                duration > 0 && onSeekTo ? 'cursor-pointer hover:bg-[#44475a] group' : ''
+              }`}
+              title={duration > 0 && onSeekTo ? 'Seek' : undefined}
+              onClick={(e) => {
+                if (!duration || duration <= 0 || !onSeekTo) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                onSeekTo(ratio * duration);
+              }}
+            >
+              <div
+                className="h-full bg-[#bd93f9] rounded-full transition-all duration-75 group-hover:bg-[#ff79c6]"
+                style={{ width: `${duration > 0 ? Math.min(100, (position / duration) * 100) : 0}%` }}
+              />
             </div>
 
             <div className="flex items-center justify-between gap-1 pt-0.5 overflow-x-auto">

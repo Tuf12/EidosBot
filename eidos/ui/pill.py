@@ -47,7 +47,8 @@ from eidos.ui.attachments import (
     staging_path,
 )
 
-from eidos.ui.chat import ChatHistoryWidget
+from eidos.ui.chat import ChatHistoryWidget, open_chat_link
+from eidos.ui.shared_files import SharedFilesPulloutWidget, open_containing_folder
 from eidos.ui.speech_bar import SpeechPlayerBar
 
 logger = logging.getLogger(__name__)
@@ -466,6 +467,7 @@ class StatusPill(QWidget):
         self._minimize_hint_shown: bool = False
         self._pending_attachments: List[Dict[str, Any]] = []
         self._attach_dir: str = str(Path.home())
+        self._active_conv_id: str = ""
 
         self._init_window()
         self._init_ui()
@@ -637,6 +639,17 @@ class StatusPill(QWidget):
         self.btn_workspace.clicked.connect(self.signal_open_workspace.emit)
         header_bar_layout.addWidget(self.btn_workspace)
 
+        self.btn_artifacts = QPushButton("📦 Artifacts (0)")
+        self.btn_artifacts.setToolTip("View artifacts and files shared in this conversation")
+        self.btn_artifacts.setStyleSheet(
+            "QPushButton { background-color: #282a36; color: #bd93f9; font-weight: bold; "
+            "border: 1px solid #44475a; border-radius: 4px; padding: 3px 8px; font-size: 11px; } "
+            "QPushButton:hover { background-color: #44475a; border-color: #bd93f9; }"
+        )
+        self.btn_artifacts.setVisible(False)
+        self.btn_artifacts.clicked.connect(self._toggle_artifacts)
+        header_bar_layout.addWidget(self.btn_artifacts)
+
         self.lbl_conv_title = QLabel("New Chat")
         self.lbl_conv_title.setStyleSheet("color: #bd93f9; font-size: 11px; font-weight: bold;")
         self.lbl_conv_title.setToolTip("Current conversation topic")
@@ -645,7 +658,10 @@ class StatusPill(QWidget):
         chat_layout.addWidget(self.chat_header_bar)
 
         self.chat_history = ChatHistoryWidget(self.chat_container)
-        chat_layout.addWidget(self.chat_history)
+        chat_layout.addWidget(self.chat_history, stretch=1)
+
+        self.shared_files_widget = SharedFilesPulloutWidget(self.chat_container)
+        chat_layout.addWidget(self.shared_files_widget, stretch=0)
 
         self.chat_container.setVisible(False)
         card_layout.addWidget(self.chat_container, stretch=1)
@@ -788,6 +804,10 @@ class StatusPill(QWidget):
         self.chat_history.signal_replay_tts.connect(self.signal_replay_tts.emit)
         self.chat_history.signal_copy_to_input.connect(self.set_prompt_text)
         self.chat_history.signal_link_clicked.connect(self._on_link_clicked)
+        self.shared_files_widget.signal_open_file.connect(self._on_shared_file_open)
+        self.shared_files_widget.signal_open_folder.connect(self._on_shared_folder_open)
+        self.shared_files_widget.signal_replay_tts.connect(self.signal_replay_tts.emit)
+        self.shared_files_widget.signal_count_changed.connect(self._on_artifacts_count_changed)
 
     def _setup_shortcuts(self):
         # Ctrl+E to toggle expand/collapse
@@ -1131,7 +1151,49 @@ class StatusPill(QWidget):
         self._last_assistant_message = ""
         self._unread_responses = 0
         self.chat_history.clear_messages()
+        self.clear_shared_files()
         self.signal_clear_chat.emit()
+
+    @pyqtSlot()
+    def _toggle_artifacts(self):
+        """Toggle the collapsible artifacts pull-out drawer."""
+        if self.shared_files_widget.files_count() > 0:
+            self.shared_files_widget.toggle_expanded()
+            if self.shared_files_widget.is_expanded():
+                self.shared_files_widget.setVisible(True)
+
+    @pyqtSlot(int)
+    def _on_artifacts_count_changed(self, count: int):
+        """Update header bar artifacts button visibility and label."""
+        noun = "artifact" if count == 1 else "artifacts"
+        self.btn_artifacts.setText(f"📦 Artifacts ({count})")
+        self.btn_artifacts.setToolTip(f"{count} {noun} available in this conversation (click to toggle)")
+        self.btn_artifacts.setVisible(count > 0)
+
+    @pyqtSlot(str)
+    def _on_shared_file_open(self, file_path: str):
+        """Open shared artifact using system default app."""
+        open_chat_link(file_path)
+
+    @pyqtSlot(str)
+    def _on_shared_folder_open(self, file_path: str):
+        """Open containing folder for shared artifact."""
+        open_containing_folder(file_path)
+
+    @pyqtSlot(list)
+    def set_shared_files(self, files: List[Dict[str, Any]]):
+        """Update artifacts and shared files for current conversation."""
+        self.shared_files_widget.set_files(files)
+
+    @pyqtSlot(dict)
+    def add_shared_file(self, file_record: Dict[str, Any]):
+        """Add or update an artifact or shared file for current conversation."""
+        self.shared_files_widget.add_file(file_record)
+
+    @pyqtSlot()
+    def clear_shared_files(self):
+        """Clear all artifacts and shared files in current view."""
+        self.shared_files_widget.clear_files()
 
     @pyqtSlot(str)
     def set_conversation_title(self, title: str):
@@ -1146,12 +1208,16 @@ class StatusPill(QWidget):
         conv_id: str,
         title: str,
         messages: List[Dict[str, Any]],
+        files: Optional[List[Dict[str, Any]]] = None,
     ):
         """Populate chat view with past messages from a persistent conversation."""
+        self._active_conv_id = conv_id
         self._last_assistant_message = ""
         self._unread_responses = 0
         self.set_conversation_title(title)
         self.chat_history.clear_messages()
+        if files is not None:
+            self.set_shared_files(files)
         if not messages:
             return
 

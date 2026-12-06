@@ -57,6 +57,7 @@ class UIController(QObject):
     signal_sync_conversation = pyqtSignal(str, str, list)
     signal_remote_model_changed = pyqtSignal(str)
     signal_job_focus_changed = pyqtSignal(object, object)
+    signal_file_shared = pyqtSignal(dict)
 
     def __init__(
         self,
@@ -153,11 +154,36 @@ class UIController(QObject):
         self.signal_sync_conversation.connect(self._apply_conversation_sync)
         self.signal_remote_model_changed.connect(self._on_remote_model_changed)
         self.signal_job_focus_changed.connect(self.pill.update_job_scope)
+        self.signal_file_shared.connect(self._handle_file_shared)
+
+        try:
+            self._shared_files().add_listener(self._on_file_shared_event)
+        except Exception as exc:
+            logger.debug("Could not attach shared files listener on UIController init: %s", exc)
+
+    def _on_file_shared_event(self, record: Dict[str, Any]):
+        """Thread-safe callback from SharedFileRegistry to forward shared file event."""
+        try:
+            self.signal_file_shared.emit(dict(record))
+        except Exception as exc:
+            logger.debug("Failed emitting signal_file_shared: %s", exc)
+
+    @pyqtSlot(dict)
+    def _handle_file_shared(self, record: dict):
+        """Handle newly shared file record on Qt main thread and route to pill."""
+        conv_id = str(record.get("conversation_id") or "")
+        active_id = self._conversation_id()
+        if not conv_id or not active_id or conv_id == active_id:
+            self.pill.add_shared_file(record)
 
     @pyqtSlot(str, str, list)
     def _apply_conversation_sync(self, conv_id: str, title: str, messages: list):
         """Update desktop chat view when active conversation changes remotely."""
-        self.pill.load_conversation_messages(conv_id, title, messages)
+        try:
+            files = self._shared_files().list_records(conv_id) if conv_id else []
+        except Exception:
+            files = []
+        self.pill.load_conversation_messages(conv_id, title, messages, files=files)
         self.pill.set_task_running(self.is_task_running())
         if self.is_task_running():
             self.pill.set_status("thinking", f"Conversation: {title}")
@@ -169,6 +195,7 @@ class UIController(QObject):
         """Clear conversational history in the active agent loop."""
         if self._agent_loop is not None:
             self._agent_loop.clear_history()
+        self.pill.clear_shared_files()
         self.pill.set_status("idle", "Chat history cleared")
 
     def _register_kill_switch_callbacks(self):
@@ -342,13 +369,15 @@ class UIController(QObject):
         if self._agent_loop is None:
             self.pill.chat_history.clear_messages()
             self.pill.clear_attachments()
+            self.pill.clear_shared_files()
             self.pill.set_conversation_title("New Chat")
             self.pill.set_status("idle", "New chat started")
             return
 
         new_id = self._agent_loop.start_new_conversation(title="New Chat")
         self.pill.clear_attachments()
-        self.pill.load_conversation_messages(new_id, "New Chat", [])
+        self.pill.clear_shared_files()
+        self.pill.load_conversation_messages(new_id, "New Chat", [], files=[])
         self.pill.set_status("idle", "Started new conversation")
 
     @pyqtSlot(str)
@@ -363,8 +392,12 @@ class UIController(QObject):
             conv = store.get_conversation(conv_id)
             title = conv.get("title", "New Chat") if conv else "New Chat"
             messages = store.get_messages(conv_id)
+            try:
+                files = self._shared_files().list_records(conv_id)
+            except Exception:
+                files = []
             self.pill.clear_attachments()
-            self.pill.load_conversation_messages(conv_id, title, messages)
+            self.pill.load_conversation_messages(conv_id, title, messages, files=files)
             if not self.pill.is_expanded:
                 self.pill.expand_chat()
             self.pill.set_status("idle", f"Loaded: {title}")
@@ -376,7 +409,9 @@ class UIController(QObject):
             return
         if getattr(self._agent_loop, "active_conversation_id", None) == conv_id:
             new_id = self._agent_loop.start_new_conversation(title="New Chat")
-            self.pill.load_conversation_messages(new_id, "New Chat", [])
+            self.pill.clear_attachments()
+            self.pill.clear_shared_files()
+            self.pill.load_conversation_messages(new_id, "New Chat", [], files=[])
             self.pill.set_status("idle", "Conversation deleted")
 
     @pyqtSlot(dict)
@@ -461,6 +496,18 @@ class UIController(QObject):
     def set_remote_gateway(self, gateway):
         """Set the Remote Gateway Server instance."""
         self._remote_gw = gateway
+        if gateway is not None:
+            gw_files = getattr(gateway, "files", None)
+            if gw_files is not None and hasattr(gw_files, "add_listener"):
+                gw_files.add_listener(self._on_file_shared_event)
+                if self._agent_loop is not None:
+                    self._agent_loop.file_share = gw_files
+                cid = self._conversation_id()
+                if cid:
+                    try:
+                        self.pill.set_shared_files(gw_files.list_records(cid))
+                    except Exception:
+                        pass
         self._rebind_confirmation_callbacks()
 
     def _rebind_confirmation_callbacks(self):
@@ -632,6 +679,13 @@ class UIController(QObject):
         """Attach agent loop and hook UI visual feedback to perception and actions."""
         self._agent_loop = agent_loop
 
+        # Wire file sharing registry between agent loop and desktop UI
+        registry = self._shared_files()
+        if getattr(agent_loop, "file_share", None) is None:
+            agent_loop.file_share = registry
+        elif hasattr(agent_loop.file_share, "add_listener"):
+            agent_loop.file_share.add_listener(self._on_file_shared_event)
+
         # Hook gatekeeper's confirmation prompt to UI modal (and remote callbacks if present)
         self._rebind_confirmation_callbacks()
 
@@ -751,7 +805,11 @@ class UIController(QObject):
             conv = agent_loop.conversation_store.get_conversation(agent_loop.active_conversation_id)
             title = conv.get("title", "New Chat") if conv else "New Chat"
             msgs = agent_loop.conversation_store.get_messages(agent_loop.active_conversation_id)
-            self.pill.load_conversation_messages(agent_loop.active_conversation_id, title, msgs)
+            try:
+                files = self._shared_files().list_records(agent_loop.active_conversation_id)
+            except Exception:
+                files = []
+            self.pill.load_conversation_messages(agent_loop.active_conversation_id, title, msgs, files=files)
 
     @pyqtSlot(str)
     def _on_voice_transcribed(self, text: str):
@@ -942,6 +1000,8 @@ class UIController(QObject):
         registry = getattr(gateway, "files", None) if gateway is not None else None
         if registry is not None:
             return registry
+        if self._agent_loop is not None and getattr(self._agent_loop, "file_share", None) is not None:
+            return self._agent_loop.file_share
         if self._local_files is None:
             from eidos.gateway.files import SharedFileRegistry
 

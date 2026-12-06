@@ -193,7 +193,9 @@ class ShellExecutor:
                     "sandboxed": True,
                 }
 
-            shell_risk, shell_risk_reason = RiskClassifier.classify_shell_command(cmd_clean)
+            shell_risk, shell_risk_reason = RiskClassifier.classify_shell_command(
+                cmd_clean, cwd=work_dir, sandboxed=True
+            )
             if shell_risk == RiskLevel.LEVEL_3_DESTRUCTIVE:
                 allowed, deny_reason = self.gatekeeper.evaluate(
                     "shell",

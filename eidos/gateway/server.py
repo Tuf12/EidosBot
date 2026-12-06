@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 # Set while one browser tab switches or rewinds a chat, so other tabs stay where they are.
 _ws_target: ContextVar[Optional[int]] = ContextVar("eidos_gateway_ws", default=None)
 
-WEB_DIST_DIR = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
+from eidos.gateway.web_build import WEB_DIST_DIR, ensure_web_dist_built
 
 
 def resolve_gateway_token(
@@ -470,12 +470,18 @@ class RemoteGatewayServer:
         self._confirm_lock = threading.Lock()
         self._desktop_ui: Any = None
         self._telegram_gw: Any = None
-        self.files = SharedFileRegistry(on_shared=self._on_file_shared)
+        loop_share = getattr(self.agent_loop, "file_share", None)
+        if loop_share is not None and hasattr(loop_share, "add_listener"):
+            self.files = loop_share
+            self.files.add_listener(self._on_file_shared)
+        else:
+            self.files = SharedFileRegistry(on_shared=self._on_file_shared)
+            if self.agent_loop is not None:
+                try:
+                    self.agent_loop.file_share = self.files
+                except Exception:
+                    logger.debug("Could not attach file registry to the agent loop.")
         self.live_tts = LiveTtsHub()
-        try:
-            self.agent_loop.file_share = self.files
-        except Exception:
-            logger.debug("Could not attach file registry to the agent loop.")
 
         # Track agent state. Cloud mode can have several conversations in flight;
         # current_state stays "thinking" while any of them is still running.
@@ -1109,8 +1115,6 @@ class RemoteGatewayServer:
         """Vocalize message through Kokoro TTS."""
         if not self._verify_auth(request):
             return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
-        if self._local_work_in_progress():
-            return web.json_response({"ok": False, "error": self._local_work_message()}, status=409)
 
         try:
             data = await request.json()
@@ -1130,8 +1134,6 @@ class RemoteGatewayServer:
         """Synthesize text into a WAV stream using Kokoro-82M (Approach A)."""
         if not self._verify_auth(request):
             return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
-        if self._local_work_in_progress():
-            return web.json_response({"ok": False, "error": self._local_work_message()}, status=409)
 
         text = ""
         voice = None
@@ -1197,8 +1199,6 @@ class RemoteGatewayServer:
         """Split text into progressive TTS playback chunks using OptimalX chunker."""
         if not self._verify_auth(request):
             return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
-        if self._local_work_in_progress():
-            return web.json_response({"ok": False, "error": self._local_work_message()}, status=409)
 
         text = ""
         if request.method == "GET":
@@ -1235,8 +1235,6 @@ class RemoteGatewayServer:
         session_id = request.match_info.get("session_id", "")
         if not valid_session_id(session_id):
             return web.json_response({"ok": False, "error": "Invalid session"}, status=400)
-        if self._local_work_in_progress():
-            return web.json_response({"ok": False, "error": self._local_work_message()}, status=409)
         try:
             data = await request.json()
         except Exception:
@@ -1330,6 +1328,14 @@ class RemoteGatewayServer:
         session = self.live_tts.get(session_id) if valid_session_id(session_id) else None
         if session is None:
             return web.json_response({"ok": False, "error": "Session not found"}, status=404)
+
+        # If audio is currently generating, wait briefly (up to 3s) for first chunk to be synthesized
+        if len(session._buf) <= 44 and not session.complete and not session.error:
+            for _ in range(30):
+                await asyncio.sleep(0.1)
+                if len(session._buf) > 44 or session.complete or session.error:
+                    break
+
         blob = session.wav_bytes()
         if len(blob) <= 44:
             return web.json_response({"ok": False, "error": "Audio is still being generated"}, status=409)
@@ -2663,6 +2669,8 @@ class RemoteGatewayServer:
         if self._thread and self._thread.is_alive():
             logger.warning("Remote Gateway server already running.")
             return
+
+        ensure_web_dist_built()
 
         # Hook agent observer callbacks if supported
         if hasattr(self.agent_loop, "register_callback"):

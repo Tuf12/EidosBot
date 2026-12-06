@@ -105,10 +105,35 @@ class SharedFileRegistry:
         default_inbox = Path.home() / "EidosWorkspace" / "inbox"
         self._index_path = Path(os.path.expanduser(index_path)).resolve() if index_path else default_index
         self._inbox = Path(os.path.expanduser(inbox_dir)).resolve() if inbox_dir else default_inbox
-        self._on_shared = on_shared
         self._lock = threading.Lock()
+        self._listeners: List[Callable[[Dict[str, Any]], None]] = []
+        if on_shared:
+            self._listeners.append(on_shared)
         self._items: Dict[str, Dict[str, Any]] = {}
         self._load()
+
+    @property
+    def on_shared(self) -> Optional[Callable[[Dict[str, Any]], None]]:
+        with self._lock:
+            return self._listeners[0] if self._listeners else None
+
+    @on_shared.setter
+    def on_shared(self, callback: Optional[Callable[[Dict[str, Any]], None]]):
+        with self._lock:
+            if callback and callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def add_listener(self, listener: Callable[[Dict[str, Any]], None]) -> None:
+        """Register a callback for newly shared file records."""
+        with self._lock:
+            if listener not in self._listeners:
+                self._listeners.append(listener)
+
+    def remove_listener(self, listener: Callable[[Dict[str, Any]], None]) -> None:
+        """Unregister a file share callback."""
+        with self._lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
 
     def register(
         self,
@@ -162,11 +187,14 @@ class SharedFileRegistry:
 
         public = self.to_public(record)
         public["already_shared"] = not created
-        if created and self._on_shared:
-            try:
-                self._on_shared(public)
-            except Exception as exc:
-                logger.warning("File share listener failed: %s", exc)
+        if created:
+            with self._lock:
+                callbacks = list(self._listeners)
+            for cb in callbacks:
+                try:
+                    cb(public)
+                except Exception as exc:
+                    logger.warning("File share listener failed: %s", exc)
         return public
 
     def save_upload(

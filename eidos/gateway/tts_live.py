@@ -245,26 +245,18 @@ def _cleanup_wav(path: str) -> None:
 
 def run_live_session(session: LiveTtsSession, synthesize_stream: SynthStream) -> None:
     """Produce the WAV body. Safe to call from a background thread."""
-    frame_samples = int(SAMPLE_RATE * FRAME_SEC)
-    rng_state = [session.created and int(session.created * 1000) % 100000 or 1]
     try:
         session.append(wav_header(SAMPLE_RATE, CHANNELS, BITS, 0xFFFFFFFF))
-        deadline = time.time() + WAIT_FOR_TEXT_SEC
-        while not session.text_ready.is_set():
-            if session.cancelled:
-                return
-            if time.time() > deadline:
+        if not session.text_ready.is_set():
+            if not session.text_ready.wait(timeout=WAIT_FOR_TEXT_SEC):
                 session.error = "Timed out waiting for a reply to read"
                 return
-            session.append(primer_frame(frame_samples, rng_state))
-            session.add_duration(FRAME_SEC)
-            time.sleep(FRAME_SEC)
 
         if session.cancelled or not session.text:
             return
 
-        speech_origin = session.mark_speech_start()
-        cursor = speech_origin
+        session.speech_start = 0.0
+        cursor = 0.0
         for wav_path in synthesize_stream(session.text, session.voice, session.speed):
             if session.cancelled:
                 _cleanup_wav(wav_path)
@@ -283,7 +275,7 @@ def run_live_session(session: LiveTtsSession, synthesize_stream: SynthStream) ->
             cursor += (len(pcm) // 2) / SAMPLE_RATE
             session.add_duration((len(pcm) // 2) / SAMPLE_RATE)
         if not session.cues:
-            session.add_cue(speech_origin)
+            session.add_cue(0.0)
     except Exception as exc:
         session.error = str(exc)
     finally:
@@ -331,9 +323,6 @@ class LiveTtsHub:
 
 
 def valid_session_id(value: str) -> bool:
-    if not isinstance(value, str) or len(value) != 36:
+    if not isinstance(value, str) or not (4 <= len(value) <= 64):
         return False
-    try:
-        return str(uuid.UUID(value)) == value.lower()
-    except (ValueError, AttributeError, TypeError):
-        return False
+    return all(c.isalnum() or c in "-_" for c in value)
