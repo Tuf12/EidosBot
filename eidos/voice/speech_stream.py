@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections import deque
 import logging
 import os
 import queue
 import threading
-from typing import List, Optional
+import time
+from typing import Deque, List, Optional, Tuple, Union
 
+from eidos.voice.providers.base import BaseTTSProvider
 from eidos.voice.tts import KokoroTTS
 from eidos.voice.tts_service import prepare_stream
 
@@ -17,9 +20,9 @@ _SENTINEL = object()
 
 
 class SpeechStreamer:
-    """Progressive Kokoro playback aligned with OptimalX Desktop read-aloud."""
+    """Progressive audio playback pipeline supporting both native and OpenAI TTS providers."""
 
-    def __init__(self, tts: KokoroTTS):
+    def __init__(self, tts: Union[KokoroTTS, BaseTTSProvider]):
         self.tts = tts
         self._lock = threading.Lock()
         self._generation = 0
@@ -32,6 +35,10 @@ class SpeechStreamer:
         self._is_playing = False
         self._feed_voice: Optional[str] = None
         self._feed_speed: Optional[float] = None
+        self._low_latency: bool = False
+        self._utterance_q: Deque[Tuple[str, Optional[str], Optional[float], List[str]]] = deque()
+        self._utterance_active: bool = False
+        self._stt_active: bool = False
 
     def _session(self):
         playback = getattr(self.tts, "_playback", None)
@@ -48,23 +55,39 @@ class SpeechStreamer:
         )
 
     def is_speaking(self) -> bool:
-        """Return True if speech streaming is actively synthesizing or playing audio."""
+        """Return True if speech streaming is actively synthesizing, playing, or holding queued speech."""
         session = self._session()
         if session is not None and session.active:
             if session.busy():
                 return True
             return (
-                self._is_synthesizing
+                self._utterance_active
+                or self._is_synthesizing
                 or (not self._synth_q.empty())
                 or (not self._play_q.empty())
             )
         return (
-            self._is_synthesizing
+            self._utterance_active
+            or self._is_synthesizing
             or self._is_playing
             or (not self._synth_q.empty())
             or (not self._play_q.empty())
             or getattr(self.tts, "is_playing", False)
         )
+
+    def queued_count(self) -> int:
+        with self._lock:
+            return len(self._utterance_q)
+
+    def set_stt_active(self, active: bool) -> None:
+        """Hold new assistant TTS in queue while STT recording/transcription is active."""
+        should_flush = False
+        with self._lock:
+            self._stt_active = bool(active)
+            if not self._stt_active and not self._utterance_active and self._utterance_q:
+                should_flush = True
+        if should_flush:
+            self._dispatch_next_utterance()
 
     def _ensure_workers(self) -> None:
         if self._started:
@@ -73,13 +96,94 @@ class SpeechStreamer:
         threading.Thread(target=self._synth_loop, name="eidos-tts-synth", daemon=True).start()
         threading.Thread(target=self._play_loop, name="eidos-tts-play", daemon=True).start()
 
+    def _enqueue_or_start_utterance(
+        self,
+        text: str,
+        voice: Optional[str],
+        speed: Optional[float],
+        pieces: List[str],
+        interrupt: bool = False,
+    ) -> bool:
+        if interrupt:
+            self.stop()
+
+        queued = False
+        gen = 0
+        session = self._session()
+        session_busy = bool(session is not None and session.active and session.busy())
+        with self._lock:
+            busy = (
+                self._stt_active
+                or self._utterance_active
+                or self._is_synthesizing
+                or self._is_playing
+                or session_busy
+                or (not self._synth_q.empty())
+                or (not self._play_q.empty())
+            )
+            if not interrupt and busy:
+                self._utterance_q.append((text, voice, speed, pieces))
+                queued = True
+                q_len = len(self._utterance_q)
+            else:
+                self._utterance_active = True
+                gen = self._generation
+
+        if queued:
+            logger.info(
+                "Queued TTS utterance (%d chars; queue=%d, stt_active=%s).",
+                len(text),
+                q_len,
+                self._stt_active,
+            )
+            return True
+
+        self._ensure_workers()
+        if self._use_session():
+            self._session().begin()
+        logger.info(
+            "Speaking reply in %d TTS piece(s) (first %d chars, voice=%s, speed=%s).",
+            len(pieces),
+            len(pieces[0]),
+            voice,
+            speed,
+        )
+        self._synth_q.put((gen, text, voice, speed, pieces, True))
+        return True
+
+    def _dispatch_next_utterance(self) -> None:
+        item = None
+        gen = 0
+        with self._lock:
+            if self._stt_active or self._utterance_active or not self._utterance_q:
+                return
+            item = self._utterance_q.popleft()
+            self._utterance_active = True
+            gen = self._generation
+
+        if item is None:
+            return
+        text, voice, speed, pieces = item
+        self._ensure_workers()
+        if self._use_session():
+            self._session().begin()
+        logger.info(
+            "Starting queued TTS utterance in %d piece(s) (first %d chars, voice=%s, speed=%s).",
+            len(pieces),
+            len(pieces[0]),
+            voice,
+            speed,
+        )
+        self._synth_q.put((gen, text, voice, speed, pieces, True))
+
     def speak_text(
         self,
         text: str,
         voice: Optional[str] = None,
         speed: Optional[float] = None,
+        interrupt: bool = False,
     ) -> bool:
-        """Chunk a complete reply and start speaking as soon as the first clip is ready."""
+        """Chunk a reply and play it, queuing behind active TTS or active STT unless interrupt=True."""
         prepared = prepare_stream(
             text,
             voice=voice,
@@ -91,23 +195,20 @@ class SpeechStreamer:
             logger.debug("Speech streamer skipped empty/non-spoken text.")
             return False
 
-        self.stop()
-        self._ensure_workers()
-        if self._use_session():
-            self._session().begin()
-        with self._lock:
-            gen = self._generation
-        logger.info(
-            "Speaking reply in %d TTS piece(s) (first %d chars, voice=%s, speed=%s).",
-            len(prepared.pieces),
-            len(prepared.pieces[0]),
-            prepared.voice,
-            prepared.speed,
+        return self._enqueue_or_start_utterance(
+            text=prepared.text,
+            voice=prepared.voice,
+            speed=prepared.speed,
+            pieces=prepared.pieces,
+            interrupt=interrupt,
         )
-        self._synth_q.put((gen, prepared.text, prepared.voice, prepared.speed, prepared.pieces, True))
-        return True
 
-    def begin(self, voice: Optional[str] = None, speed: Optional[float] = None) -> None:
+    def begin(
+        self,
+        voice: Optional[str] = None,
+        speed: Optional[float] = None,
+        low_latency: bool = False,
+    ) -> None:
         """Start a streaming utterance (feed tokens, then finish)."""
         self.stop()
         self._ensure_workers()
@@ -115,9 +216,10 @@ class SpeechStreamer:
             self._feed_voice = voice
             self._feed_speed = speed
             self._feed_stage = 0
+            self._low_latency = low_latency
 
     def feed(self, delta: str) -> None:
-        """Append streaming text and emit clips when OptimalX window targets are met."""
+        """Append streaming text and emit clips when window targets are met."""
         if not delta:
             return
         self._ensure_workers()
@@ -125,10 +227,15 @@ class SpeechStreamer:
             self._feed_buffer += delta
             voice = self._feed_voice
             speed = self._feed_speed
+            low_latency = self._low_latency
             gen = self._generation
             emitted: List[str] = []
             while True:
-                piece, remainder, stage = self._take_feed_piece(self._feed_buffer, self._feed_stage)
+                piece, remainder, stage = self._take_feed_piece(
+                    self._feed_buffer,
+                    self._feed_stage,
+                    low_latency=low_latency,
+                )
                 if not piece:
                     break
                 self._feed_buffer = remainder
@@ -144,6 +251,7 @@ class SpeechStreamer:
             speed = self._feed_speed
             gen = self._generation
             buffer = self._feed_buffer
+            low_latency = self._low_latency
             self._feed_buffer = ""
             self._feed_stage = 0
 
@@ -156,18 +264,29 @@ class SpeechStreamer:
         )
         if not prepared:
             return
-        last = len(prepared.pieces) - 1
-        for index, piece in enumerate(prepared.pieces):
+
+        from eidos.voice.chunker import split_for_conversational_playback
+
+        pieces = (
+            split_for_conversational_playback(prepared.text)
+            if low_latency
+            else prepared.pieces
+        ) or prepared.pieces
+
+        last = len(pieces) - 1
+        for index, piece in enumerate(pieces):
             self._synth_q.put(
                 (gen, piece, prepared.voice, prepared.speed, [piece], index == last)
             )
 
     def stop(self) -> None:
-        """Cancel queued clips and stop the current player."""
+        """Cancel queued clips and stop the current player (instant barge-in)."""
         self._is_synthesizing = False
         self._is_playing = False
         with self._lock:
             self._generation += 1
+            self._utterance_active = False
+            self._utterance_q.clear()
             self._feed_buffer = ""
             self._feed_stage = 0
             self._feed_voice = None
@@ -175,6 +294,10 @@ class SpeechStreamer:
         self._drain(self._synth_q)
         self._drain(self._play_q)
         self.tts.stop()
+
+    def abort_speech(self) -> None:
+        """Explicit instant barge-in cutoff: silence audio immediately."""
+        self.stop()
 
     @staticmethod
     def _drain(q: queue.Queue) -> None:
@@ -184,23 +307,45 @@ class SpeechStreamer:
             except queue.Empty:
                 break
 
-    def _take_feed_piece(self, buffer: str, stage: int) -> tuple[str, str, int]:
-        from eidos.voice.chunker import BODY_MAX, WINDOWS, take_window
+    def _take_feed_piece(
+        self,
+        buffer: str,
+        stage: int,
+        low_latency: bool = False,
+    ) -> tuple[str, str, int]:
+        from eidos.voice.chunker import (
+            BODY_MAX,
+            CONVERSATIONAL_BODY_MAX,
+            CONVERSATIONAL_WINDOWS,
+            WINDOWS,
+            take_conversational_window,
+            take_window,
+        )
 
         text = (buffer or "").strip()
         if not text:
             return "", "", stage
-        if stage < len(WINDOWS):
-            min_chars, max_chars = WINDOWS[stage]
+
+        windows = CONVERSATIONAL_WINDOWS if low_latency else WINDOWS
+        body_max = CONVERSATIONAL_BODY_MAX if low_latency else BODY_MAX
+
+        if stage < len(windows):
+            min_chars, max_chars = windows[stage]
         else:
-            min_chars, max_chars = 1, BODY_MAX
+            min_chars, max_chars = 1, body_max
+
         if len(text) < min_chars:
             return "", buffer, stage
-        piece = take_window(text, min_chars, max_chars)
+
+        if low_latency:
+            piece = take_conversational_window(text, min_chars, max_chars)
+        else:
+            piece = take_window(text, min_chars, max_chars)
+
         if not piece:
             return "", buffer, stage
         remainder = text[len(piece) :].lstrip()
-        next_stage = stage + 1 if stage < len(WINDOWS) else stage
+        next_stage = stage + 1 if stage < len(windows) else stage
         return piece, remainder, next_stage
 
     def _synth_loop(self) -> None:
@@ -245,6 +390,12 @@ class SpeechStreamer:
                     session = self._session()
                     if session is not None and session.active:
                         session.mark_complete()
+                        while gen == self._generation and session.busy() and not self._stt_active:
+                            time.sleep(0.05)
+                    with self._lock:
+                        if gen == self._generation:
+                            self._utterance_active = False
+                    self._dispatch_next_utterance()
                 continue
             if gen != self._generation:
                 self._cleanup_wav(wav_path)

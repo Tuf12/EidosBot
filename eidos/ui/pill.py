@@ -47,7 +47,7 @@ from eidos.ui.attachments import (
     staging_path,
 )
 
-from eidos.ui.chat import ChatHistoryWidget, open_chat_link
+from eidos.ui.chat import ChatHistoryWidget, IntercomDrawerWidget, open_chat_link
 from eidos.ui.shared_files import SharedFilesPulloutWidget, open_containing_folder
 from eidos.ui.speech_bar import SpeechPlayerBar
 
@@ -412,6 +412,8 @@ class StatusPill(QWidget):
     signal_set_status = pyqtSignal(str, str)  # status_key, message
     signal_set_background_activity = pyqtSignal(bool, str, str)  # active, task, details
     signal_submit_task = pyqtSignal(str, object)  # prompt text, attachment payloads
+    signal_submit_intercom = pyqtSignal(str)      # prompt text for Intercom sidecar
+    signal_promote_intercom = pyqtSignal(str)     # message_id to promote to workflow
     signal_stop_task = pyqtSignal()  # stop active task / generation
     signal_retry_task = pyqtSignal(str)  # retry task prompt
     signal_replay_tts = pyqtSignal(str)  # replay TTS audio
@@ -468,6 +470,7 @@ class StatusPill(QWidget):
         self._pending_attachments: List[Dict[str, Any]] = []
         self._attach_dir: str = str(Path.home())
         self._active_conv_id: str = ""
+        self._intercom_mode: bool = False
 
         self._init_window()
         self._init_ui()
@@ -657,7 +660,12 @@ class StatusPill(QWidget):
 
         chat_layout.addWidget(self.chat_header_bar)
 
+        self.intercom_drawer = IntercomDrawerWidget(self.chat_container)
+        self.intercom_drawer.height_changed.connect(self._on_intercom_drawer_height_changed)
+        chat_layout.addWidget(self.intercom_drawer, stretch=0)
+
         self.chat_history = ChatHistoryWidget(self.chat_container)
+        self.chat_history.setMinimumHeight(72)
         chat_layout.addWidget(self.chat_history, stretch=1)
 
         self.shared_files_widget = SharedFilesPulloutWidget(self.chat_container)
@@ -742,6 +750,30 @@ class StatusPill(QWidget):
         self.btn_mic.clicked.connect(self.signal_toggle_mic.emit)
         prompt_bar.addWidget(self.btn_mic, alignment=Qt.AlignmentFlag.AlignBottom)
 
+        # Intercom Mode Toggle Button
+        self.btn_intercom = QPushButton("📻 Intercom")
+        self.btn_intercom.setToolTip("Toggle Intercom co-pilot mode (Ctrl+I). Chat or brainstorm without starting a task.")
+        self.btn_intercom.setCheckable(True)
+        self.btn_intercom.setStyleSheet(
+            "QPushButton { background-color: #282a36; color: #f8f8f2; "
+            "border: 1px solid #44475a; border-radius: 6px; padding: 4px 8px; font-size: 11px; } "
+            "QPushButton:hover { background-color: #44475a; color: #bd93f9; border-color: #bd93f9; }"
+        )
+        self.btn_intercom.clicked.connect(self._on_toggle_intercom_mode)
+        prompt_bar.addWidget(self.btn_intercom, alignment=Qt.AlignmentFlag.AlignBottom)
+
+        # Worker Stop Button (visible only when task is active)
+        self.btn_stop = QPushButton("⏹")
+        self.btn_stop.setToolTip("Stop active worker task / Cancel (Esc)")
+        self.btn_stop.setStyleSheet(
+            "QPushButton { background-color: #ff5555; color: #ffffff; font-weight: bold; "
+            "border-radius: 6px; padding: 6px 12px; font-size: 12px; border: none; } "
+            "QPushButton:hover { background-color: #ff3333; }"
+        )
+        self.btn_stop.setVisible(False)
+        self.btn_stop.clicked.connect(self.signal_stop_task.emit)
+        prompt_bar.addWidget(self.btn_stop, alignment=Qt.AlignmentFlag.AlignBottom)
+
         self.btn_send = QPushButton("▶")
         self.btn_send.setToolTip("Send the message and any attached files (Enter; Shift+Enter for a new line)")
         self.btn_send.setStyleSheet(
@@ -804,15 +836,25 @@ class StatusPill(QWidget):
         self.chat_history.signal_replay_tts.connect(self.signal_replay_tts.emit)
         self.chat_history.signal_copy_to_input.connect(self.set_prompt_text)
         self.chat_history.signal_link_clicked.connect(self._on_link_clicked)
+        self.chat_history.signal_promote_intercom.connect(self.signal_promote_intercom.emit)
+        self.intercom_drawer.signal_promote_intercom.connect(self.signal_promote_intercom.emit)
+        self.intercom_drawer.signal_replay_tts.connect(self.signal_replay_tts.emit)
+        self.intercom_drawer.signal_copy_to_input.connect(self.set_prompt_text)
+        self.intercom_drawer.signal_link_clicked.connect(self._on_link_clicked)
         self.shared_files_widget.signal_open_file.connect(self._on_shared_file_open)
         self.shared_files_widget.signal_open_folder.connect(self._on_shared_folder_open)
         self.shared_files_widget.signal_replay_tts.connect(self.signal_replay_tts.emit)
         self.shared_files_widget.signal_count_changed.connect(self._on_artifacts_count_changed)
+        self.shared_files_widget.height_changed.connect(self._on_shared_files_height_changed)
 
     def _setup_shortcuts(self):
         # Ctrl+E to toggle expand/collapse
         self.shortcut_toggle = QShortcut(QKeySequence("Ctrl+E"), self)
         self.shortcut_toggle.activated.connect(self.toggle_chat)
+
+        # Ctrl+I to toggle Intercom mode
+        self.shortcut_intercom = QShortcut(QKeySequence("Ctrl+I"), self)
+        self.shortcut_intercom.activated.connect(self._toggle_intercom_shortcut)
 
         # Esc to stop active task if running, or quickly collapse chat
         self.shortcut_esc = QShortcut(QKeySequence("Escape"), self)
@@ -835,19 +877,68 @@ class StatusPill(QWidget):
         else:
             self.expand_chat()
 
+    def _clamp_to_screen(self) -> None:
+        """Keep the floating pill completely inside the active screen's available geometry."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        if not avail.isValid():
+            return
+        w = max(1, min(self.width(), avail.width()))
+        h = max(1, min(self.height(), avail.height()))
+        x = max(avail.left(), min(self.x(), avail.right() - w + 1))
+        y = max(avail.top(), min(self.y(), avail.bottom() - h + 1))
+        if (x, y, w, h) != (self.x(), self.y(), self.width(), self.height()):
+            self.setGeometry(x, y, w, h)
+
+    def _reassert_topmost(self) -> None:
+        """Keep the floating pill above normal windows and inside the screen after layout shifts."""
+        if self._minimized or not self.isVisible():
+            return
+        self._clamp_to_screen()
+        self.raise_()
+
+    def _on_intercom_drawer_height_changed(self) -> None:
+        """Ensure resizing/expanding the Intercom drawer shares space inside chat_container without pushing the pill off-screen."""
+        if not self.is_expanded:
+            return
+        self.card.layout().activate()
+        self.layout().activate()
+        target_w = max(420, self._expanded_width)
+        target_h = max(350, self._expanded_height)
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            target_w = min(target_w, avail.width())
+            target_h = min(target_h, avail.height())
+        if (self.width(), self.height()) != (target_w, target_h):
+            self.resize(target_w, target_h)
+        self._clamp_to_screen()
+        self.raise_()
+
+    def _on_shared_files_height_changed(self) -> None:
+        """Ensure resizing/expanding the shared files slide-up drawer shares space inside chat_container cleanly."""
+        if not self.is_expanded:
+            return
+        self.card.layout().activate()
+        self.layout().activate()
+        self._clamp_to_screen()
+        self.raise_()
+
     def _apply_layout_while_hidden(self, apply_fn) -> None:
-        """Hide during resize so Linux compositors do not leave stale pill frames."""
+        """Apply expand/collapse geometry cleanly without unmapping the always-on-top Tool window."""
         visible = self.isVisible()
-        if visible:
-            self.hide()
         self.setUpdatesEnabled(False)
         try:
             apply_fn()
+            self._clamp_to_screen()
         finally:
             self.setUpdatesEnabled(True)
             if visible:
-                self.show()
+                self.update()
                 self.raise_()
+                QTimer.singleShot(25, self._reassert_topmost)
 
     @pyqtSlot()
     def expand_chat(self):
@@ -879,10 +970,14 @@ class StatusPill(QWidget):
 
         if screen:
             avail = screen.availableGeometry()
-            if target_x + target_w > avail.right():
-                target_x = max(avail.left(), avail.right() - target_w)
-            if target_y + target_h > avail.bottom():
-                target_y = max(avail.top(), avail.bottom() - target_h)
+            target_w = min(target_w, avail.width())
+            target_h = min(target_h, avail.height())
+            if target_x + target_w - 1 > avail.right():
+                target_x = max(avail.left(), avail.right() - target_w + 1)
+            if target_y + target_h - 1 > avail.bottom():
+                target_y = max(avail.top(), avail.bottom() - target_h + 1)
+            target_x = max(avail.left(), target_x)
+            target_y = max(avail.top(), target_y)
 
         self._expanded_pos = QPoint(target_x, target_y)
 
@@ -1151,6 +1246,7 @@ class StatusPill(QWidget):
         self._last_assistant_message = ""
         self._unread_responses = 0
         self.chat_history.clear_messages()
+        self.intercom_drawer.clear_messages()
         self.clear_shared_files()
         self.signal_clear_chat.emit()
 
@@ -1209,19 +1305,33 @@ class StatusPill(QWidget):
         title: str,
         messages: List[Dict[str, Any]],
         files: Optional[List[Dict[str, Any]]] = None,
+        intercom_messages: Optional[List[Dict[str, Any]]] = None,
     ):
-        """Populate chat view with past messages from a persistent conversation."""
+        """Populate Worker chat view and Intercom drawer from a persistent conversation."""
         self._active_conv_id = conv_id
         self._last_assistant_message = ""
         self._unread_responses = 0
         self.set_conversation_title(title)
         self.chat_history.clear_messages()
+        self.intercom_drawer.clear_messages()
         if files is not None:
             self.set_shared_files(files)
-        if not messages:
+        if not messages and not intercom_messages:
             return
 
-        for msg in messages:
+        main_msgs: List[Dict[str, Any]] = []
+        ic_msgs: List[Dict[str, Any]] = list(intercom_messages or [])
+        for msg in (messages or []):
+            if str(msg.get("thread") or "main").lower() == "intercom":
+                if intercom_messages is None:
+                    ic_msgs.append(msg)
+            else:
+                main_msgs.append(msg)
+
+        if ic_msgs:
+            self.intercom_drawer.load_messages(ic_msgs)
+
+        for msg in main_msgs:
             role = (msg.get("role") or "assistant").lower()
             if role == "system":
                 continue
@@ -1333,16 +1443,25 @@ class StatusPill(QWidget):
         """Update prompt bar and send/stop button when task starts or finishes."""
         self._is_task_running = running
         if running:
-            self.btn_send.setText("⏹")
-            self.btn_send.setToolTip("Stop active task / Cancel (Esc)")
+            self.btn_stop.setVisible(True)
+            self.btn_send.setText("📻")
+            self.btn_send.setToolTip("Send message to Intercom (chat or steer while worker is active)")
             self.btn_send.setStyleSheet(
-                "QPushButton { background-color: #ff5555; color: #ffffff; font-weight: bold; "
+                "QPushButton { background-color: #bd93f9; color: #282a36; font-weight: bold; "
                 "border-radius: 6px; padding: 6px 12px; font-size: 12px; border: none; } "
-                "QPushButton:hover { background-color: #ff3333; }"
+                "QPushButton:hover { background-color: #ff79c6; }"
             )
+            self.prompt_input.setPlaceholderText("Chat with Intercom (brainstorm, ask questions, or steer worker)...")
         else:
-            self.btn_send.setText("▶")
-            self.btn_send.setToolTip("Execute prompt (Enter)")
+            self.btn_stop.setVisible(False)
+            if self._intercom_mode:
+                self.btn_send.setText("📻")
+                self.btn_send.setToolTip("Send message to Intercom")
+                self.prompt_input.setPlaceholderText("Chat with Intercom (brainstorm, ask questions, or steer worker)...")
+            else:
+                self.btn_send.setText("▶")
+                self.btn_send.setToolTip("Execute prompt (Enter)")
+                self.prompt_input.setPlaceholderText(PROMPT_PLACEHOLDER)
             self.btn_send.setStyleSheet(
                 "QPushButton { background-color: #bd93f9; color: #282a36; font-weight: bold; "
                 "border-radius: 6px; padding: 6px 12px; font-size: 12px; border: none; } "
@@ -1398,6 +1517,7 @@ class StatusPill(QWidget):
         self._collapsed_width = max(self._collapsed_width, width)
         if self.height() != height or self.width() < width:
             self.resize(width, height)
+        self._clamp_to_screen()
 
     def set_auto_speak(self, enabled: bool):
         """Show the same Auto-Read on/off state the web app uses."""
@@ -1701,14 +1821,73 @@ class StatusPill(QWidget):
         else:
             self.signal_emergency_kill.emit()
 
-    def _on_submit_prompt(self):
-        if self._is_task_running:
-            # Clicking stop button cancels active task
-            self.signal_stop_task.emit()
-            return
+    @pyqtSlot()
+    def _toggle_intercom_shortcut(self):
+        """Toggle Intercom mode via Ctrl+I."""
+        self.btn_intercom.setChecked(not self.btn_intercom.isChecked())
+        self._on_toggle_intercom_mode()
 
+    def _on_toggle_intercom_mode(self):
+        self._intercom_mode = self.btn_intercom.isChecked()
+        if self._intercom_mode:
+            self.btn_intercom.setText("📻 Intercom: ON")
+            self.btn_intercom.setStyleSheet(
+                "QPushButton { background-color: #bd93f9; color: #282a36; font-weight: bold; "
+                "border-radius: 4px; padding: 4px 8px; font-size: 11px; border: 1px solid #bd93f9; }"
+            )
+            self.btn_send.setText("📻")
+            self.btn_send.setToolTip("Send message to Intercom")
+            self.prompt_input.setPlaceholderText("Chat with Intercom (brainstorm, ask questions, or steer worker)...")
+            if not self.is_expanded:
+                self.expand_chat()
+            self.intercom_drawer.set_expanded(True)
+        else:
+            self.btn_intercom.setText("📻 Intercom")
+            self.btn_intercom.setStyleSheet(
+                "QPushButton { background-color: #282a36; color: #f8f8f2; "
+                "border: 1px solid #44475a; border-radius: 4px; padding: 4px 8px; font-size: 11px; } "
+                "QPushButton:hover { background-color: #44475a; color: #bd93f9; border-color: #bd93f9; }"
+            )
+            if not self._is_task_running:
+                self.btn_send.setText("▶")
+                self.btn_send.setToolTip("Execute prompt (Enter)")
+                self.prompt_input.setPlaceholderText(PROMPT_PLACEHOLDER)
+
+    def add_intercom_message(self, role: str, content: str, message_id: Optional[str] = None):
+        """Display an Intercom message bubble in the collapsible Intercom drawer."""
+        self.expand_chat()
+        return self.intercom_drawer.add_intercom_message(role, content, message_id=message_id, auto_expand=True)
+
+    def _on_submit_prompt(self):
         prompt = self.prompt_input.toPlainText().strip()
         attachments = self.attachment_payload()
+
+        # Handle explicit slash commands for Intercom / Steering
+        if prompt.startswith("/intercom ") or prompt.startswith("/chat "):
+            clean_text = re.sub(r"^/(?:intercom|chat)\s+", "", prompt).strip()
+            self.clear_prompt()
+            if not self.is_expanded:
+                self.expand_chat()
+            self.signal_submit_intercom.emit(clean_text)
+            return
+
+        if prompt.startswith("/steer "):
+            clean_text = prompt[7:].strip()
+            self.clear_prompt()
+            if not self.is_expanded:
+                self.expand_chat()
+            self.signal_submit_intercom.emit(f"Please tell the worker: {clean_text}")
+            return
+
+        # If Intercom mode is toggled, OR if a task is currently executing:
+        if self._intercom_mode or self._is_task_running:
+            if prompt:
+                self.clear_prompt()
+                if not self.is_expanded:
+                    self.expand_chat()
+                self.signal_submit_intercom.emit(prompt)
+                return
+
         if not prompt and not attachments:
             return
 
@@ -1723,8 +1902,10 @@ class StatusPill(QWidget):
         self.card.layout().activate()
         self.layout().activate()
         if self.is_expanded:
+            self._clamp_to_screen()
             return
         self.resize(self.width(), self.minimumSizeHint().height())
+        self._clamp_to_screen()
 
     # Window moving and frameless border/corner resizing
     def _get_resize_edge(self, global_pos: QPoint) -> Optional[str]:
@@ -1763,6 +1944,13 @@ class StatusPill(QWidget):
         # Interactive controls are never draggable
         if isinstance(child, (QPushButton, QPlainTextEdit, QSizeGrip, QScrollArea)):
             return False
+        if self.intercom_drawer.isVisible():
+            drawer_rect = QRect(
+                self.intercom_drawer.mapToGlobal(QPoint(0, 0)),
+                self.intercom_drawer.size(),
+            )
+            if drawer_rect.contains(global_pos):
+                return False
         if self.attach_scroll.isVisible():
             attach_rect = QRect(
                 self.attach_scroll.mapToGlobal(QPoint(0, 0)),

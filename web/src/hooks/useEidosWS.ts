@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { AgentState, BackgroundActivity, ChatAction, ChatMessage, ConfirmationRecord, InboundWSEvent, JobFocusState, OutboundWSMessage, SharedFile } from '../types/gateway';
+import { AgentState, BackgroundActivity, ChatAction, ChatMessage, ConfirmationRecord, InboundWSEvent, JobFocusState, OutboundWSMessage, SharedFile, WorkerTelemetry } from '../types/gateway';
 
 /** Turn gateway tool events into the action chips shown on an assistant message. */
 function normalizeActions(raw: any): ChatAction[] {
@@ -35,6 +35,7 @@ function mapHistoryMessage(m: any, index: number): ChatMessage {
     actions: traceInBody ? [] : actions,
     timestamp: m?.timestamp || Date.now(),
     isHistorical: true,
+    thread: m?.thread === 'intercom' ? 'intercom' : 'main',
   };
 }
 
@@ -198,6 +199,7 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
     task: '',
     details: '',
   });
+  const [workerTelemetry, setWorkerTelemetry] = useState<WorkerTelemetry | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<number | null>(null);
@@ -265,6 +267,30 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
             }
           })
           .catch((e) => addLog(`HTTP error: ${e}`));
+      } else if ((msg.type === 'send_intercom_prompt' || (msg as any).type === 'intercom_prompt') && msg.text) {
+        fetch('/api/intercom/prompt', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            text: msg.text,
+            conversation_id: msg.conversation_id || conversationIdRef.current || '',
+          }),
+        }).catch((e) => addLog(`HTTP error: ${e}`));
+      } else if (msg.type === 'steer_task' && (msg as any).directive) {
+        fetch('/api/intercom/steer', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ directive: (msg as any).directive }),
+        }).catch((e) => addLog(`HTTP error: ${e}`));
+      } else if (msg.type === 'promote_intercom_message' && (msg as any).message_id) {
+        fetch('/api/intercom/promote', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            message_id: (msg as any).message_id,
+            conversation_id: msg.conversation_id || conversationIdRef.current || '',
+          }),
+        }).catch((e) => addLog(`HTTP error: ${e}`));
       } else if (msg.type === 'new_chat') {
         fetch('/api/conversations/new', {
           method: 'POST',
@@ -798,6 +824,39 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
               });
               addLog(`File ready: ${file.name}`);
             }
+          } else if (ev === 'worker_telemetry' && data.telemetry) {
+            setWorkerTelemetry(data.telemetry);
+          } else if (ev === 'intercom_message' && (data as any).message) {
+            const rawMsg = (data as any).message;
+            setMessages((prev) => {
+              const role = rawMsg.role?.toLowerCase() || 'assistant';
+              const content = rawMsg.content || '';
+              const existingIdx = prev.findIndex((m) => m.id === rawMsg.id);
+              const optimisticIdx =
+                existingIdx >= 0
+                  ? existingIdx
+                  : role === 'user'
+                  ? prev.findIndex(
+                      (m) =>
+                        m.id.startsWith('intercom-user-') &&
+                        m.thread === 'intercom' &&
+                        m.content.trim() === content.trim()
+                    )
+                  : -1;
+              const newMsg: ChatMessage = {
+                id: rawMsg.id || `intercom-${Date.now()}`,
+                role,
+                content,
+                timestamp: rawMsg.timestamp || Date.now(),
+                thread: 'intercom',
+              };
+              if (optimisticIdx >= 0) {
+                const updated = [...prev];
+                updated[optimisticIdx] = newMsg;
+                return updated;
+              }
+              return [...prev, newMsg];
+            });
           } else if (ev === 'log' && data.message) {
             addLog(data.message);
           }
@@ -963,6 +1022,59 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
     sendMessage({ type: 'clear' });
   }, [sendMessage]);
 
+  /** Send an out-of-band conversational prompt to Intercom sidecar. */
+  const sendIntercomPrompt = useCallback(
+    (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      const cid = conversationIdRef.current || conversationId || '';
+      // Optimistically append user message to local state
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `intercom-user-${Date.now()}`,
+          role: 'user',
+          content: trimmed,
+          timestamp: Date.now(),
+          thread: 'intercom',
+        },
+      ]);
+      sendMessage({
+        type: 'send_intercom_prompt',
+        text: trimmed,
+        conversation_id: cid || undefined,
+      });
+      addLog(`[Intercom] Sent: "${trimmed.slice(0, 40)}"`);
+    },
+    [sendMessage, conversationId, addLog]
+  );
+
+  /** Inject a live steering directive into the running worker. */
+  const steerTask = useCallback(
+    (directive: string) => {
+      const trimmed = directive.trim();
+      if (!trimmed) return;
+      sendMessage({
+        type: 'steer_task',
+        directive: trimmed,
+      });
+    },
+    [sendMessage]
+  );
+
+  /** Promote an Intercom message into the main conversation workflow. */
+  const promoteIntercomMessage = useCallback(
+    (messageId: string) => {
+      if (!messageId) return;
+      sendMessage({
+        type: 'promote_intercom_message',
+        message_id: messageId,
+        conversation_id: conversationId || undefined,
+      });
+    },
+    [sendMessage, conversationId]
+  );
+
   return {
     token,
     setToken,
@@ -971,6 +1083,7 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
     stateDetails,
     isKilled,
     backgroundWork,
+    workerTelemetry,
     jobFocus,
     confirmations,
     messages,
@@ -985,6 +1098,9 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
     startNewChat,
     switchConversation,
     sendPrompt,
+    sendIntercomPrompt,
+    steerTask,
+    promoteIntercomMessage,
     editAndRetry,
     retryNotice,
     clearRetryNotice: () => setRetryNotice(null),

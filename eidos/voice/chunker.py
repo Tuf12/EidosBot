@@ -24,10 +24,23 @@ WINDOWS: Tuple[Tuple[int, int], ...] = (
     (HEAD2_MIN, HEAD2_MAX),
 )
 
+# Ultra-low latency conversational windows for live Intercom / hands-free voice
+CONVERSATIONAL_HEAD1_MIN = 10
+CONVERSATIONAL_HEAD1_MAX = 70
+CONVERSATIONAL_HEAD2_MIN = 50
+CONVERSATIONAL_HEAD2_MAX = 140
+CONVERSATIONAL_BODY_MAX = 240
+
+CONVERSATIONAL_WINDOWS: Tuple[Tuple[int, int], ...] = (
+    (CONVERSATIONAL_HEAD1_MIN, CONVERSATIONAL_HEAD1_MAX),
+    (CONVERSATIONAL_HEAD2_MIN, CONVERSATIONAL_HEAD2_MAX),
+)
+
 # Legacy alias for callers that still reference a steady-state size.
 DEFAULT_TTS_CHUNK_SIZES: Tuple[int, ...] = (HEAD1_MAX, HEAD2_MAX, BODY_MAX)
 
 _SENTENCE_BREAK = re.compile(r"""[.!?]["')\]]*(?=\s|$)""")
+_CLAUSE_BREAK = re.compile(r"""[,;:—\n]|[.!?]["')\]]*(?=\s|$)""")
 
 
 def text_for_speech(text: str) -> str:
@@ -41,6 +54,10 @@ def normalize_text(text: str | None) -> str:
 
 def _sentence_breaks(window_text: str) -> List[int]:
     return [match.end() for match in _SENTENCE_BREAK.finditer(window_text)]
+
+
+def _clause_breaks(window_text: str) -> List[int]:
+    return [match.end() for match in _CLAUSE_BREAK.finditer(window_text)]
 
 
 def take_window(text: str, min_chars: int, max_chars: int) -> str:
@@ -61,6 +78,58 @@ def take_window(text: str, min_chars: int, max_chars: int) -> str:
     if space_from_min > 0:
         return text[:space_from_min].rstrip()
     return window_text
+
+
+def take_conversational_window(text: str, min_chars: int = CONVERSATIONAL_HEAD1_MIN, max_chars: int = CONVERSATIONAL_HEAD1_MAX) -> str:
+    """Extract a fast early clause or sentence boundary for ultra-low latency voice."""
+    if not text:
+        return ""
+
+    window_text = text[:max_chars]
+    # Check for clause or sentence breaks in range (earliest break above min_chars)
+    clause_ends = _clause_breaks(window_text)
+    clauses_in_range = [index for index in clause_ends if min_chars <= index <= max_chars]
+    if clauses_in_range:
+        # Emit earliest valid break so playback starts on the very first clause
+        return text[: clauses_in_range[0]].rstrip()
+
+    # If text fits completely within max_chars and has no early breaks, return whole text
+    if len(text) <= max_chars:
+        return text
+
+    # Fallback to space break
+    space_from_min = window_text.rfind(" ")
+    if space_from_min >= min_chars:
+        return text[:space_from_min].rstrip()
+    if space_from_min > 0:
+        return text[:space_from_min].rstrip()
+    return window_text
+
+
+def split_for_conversational_playback(text: str | None) -> List[str]:
+    """Split text into fast conversational chunks starting with short early clauses."""
+    remaining = normalize_text(text)
+    if not remaining:
+        return []
+
+    pieces: List[str] = []
+    stage = 0
+    while remaining:
+        if stage < len(CONVERSATIONAL_WINDOWS):
+            min_chars, max_chars = CONVERSATIONAL_WINDOWS[stage]
+        else:
+            min_chars, max_chars = 1, CONVERSATIONAL_BODY_MAX
+        piece = take_conversational_window(remaining, min_chars, max_chars)
+        if not piece:
+            break
+        remaining = remaining[len(piece) :].strip()
+        if remaining and len(remaining) < 16:
+            piece = f"{piece} {remaining}".strip()
+            remaining = ""
+        pieces.append(piece)
+        if stage < len(CONVERSATIONAL_WINDOWS):
+            stage += 1
+    return pieces
 
 
 def split_for_tts_playback(text: str | None) -> List[str]:

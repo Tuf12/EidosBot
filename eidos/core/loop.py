@@ -4,6 +4,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import queue
 import threading
 import time
 import uuid
@@ -16,6 +17,7 @@ from eidos.core.clock import EidosClock
 from eidos.core.task_run import TaskRun, current_run
 from eidos.core.context import EIDOS_TOOLS, build_system_prompt
 from eidos.core.stall import StallTracker
+from eidos.core.telemetry import AgentTelemetryObserver, WorkerTelemetrySnapshot
 from eidos.core.tool_registry import ToolRegistry
 from eidos.integrations.mcp_client import MCPClientManager
 from eidos.integrations.mcp_config import MCPConfigManager
@@ -78,6 +80,8 @@ class AgentLoop:
         self._task_runs: Dict[str, TaskRun] = {}
         self._task_runs_lock = threading.Lock()
         self._last_task_finished_time = time.monotonic()
+        self.telemetry = AgentTelemetryObserver()
+        self._steering_queue: queue.Queue[str] = queue.Queue()
         self.compute_policy = ComputePolicy.from_config(
             self.config,
             is_task_active=self.has_running_task,
@@ -391,6 +395,7 @@ class AgentLoop:
             device=voice_cfg.get("device", "cpu"),
             stt_device=voice_cfg.get("stt_device", "cpu"),
             hotkey_str=voice_cfg.get("push_to_talk_hotkey"),
+            config=self.config,
         )
         self.voice.register_on_transcribed(
             lambda _text: self.compute_policy.touch_user_activity()
@@ -629,6 +634,35 @@ class AgentLoop:
         """Return True if an agent task or background batch job is actively running."""
         is_job = hasattr(self, "jobs") and self.jobs and self.jobs.is_worker_running()
         return self.has_running_task() or bool(is_job)
+
+    def steer_task(self, directive: str) -> bool:
+        """Queue a mid-run steering directive for the active task.
+
+        Returns True if a task is running and the directive was queued, False otherwise.
+        """
+        cleaned = (directive or "").strip()
+        if not cleaned:
+            return False
+        with self._task_runs_lock:
+            has_active = bool(self._task_runs)
+        if not has_active and not self.has_running_task():
+            logger.info("Cannot steer task: No active task running.")
+            return False
+
+        self._steering_queue.put(cleaned)
+        logger.info("Queued mid-run steering directive: '%s'", cleaned)
+        self.telemetry.update(status_label=f"Steering directive queued: {cleaned[:60]}")
+        return True
+
+    def drain_steering_queue(self) -> List[str]:
+        """Drain and return all queued mid-run steering directives."""
+        directives: List[str] = []
+        while not self._steering_queue.empty():
+            try:
+                directives.append(self._steering_queue.get_nowait())
+            except queue.Empty:
+                break
+        return directives
 
     def _mark_run_finished(self) -> None:
         run = current_run.get()
@@ -1069,16 +1103,19 @@ class AgentLoop:
 
         # Update Voice settings
         voice_cfg = new_config.get("voice", {})
-        if voice_cfg:
-            from eidos.voice.tts_service import resolve_speed
-            from eidos.voice.voices import normalize_voice_id
+        if voice_cfg and hasattr(self, "voice") and self.voice:
+            if hasattr(self.voice, "update_config"):
+                self.voice.update_config(new_config)
+            else:
+                from eidos.voice.tts_service import resolve_speed
+                from eidos.voice.voices import normalize_voice_id
 
-            if "tts_voice" in voice_cfg:
-                self.voice.tts.default_voice = normalize_voice_id(voice_cfg["tts_voice"])
-            if "tts_speed" in voice_cfg:
-                self.voice.tts.default_speed = resolve_speed(float(voice_cfg["tts_speed"]))
-            if "stt_device" in voice_cfg and hasattr(self.voice, "stt"):
-                self.voice.stt.device = str(voice_cfg["stt_device"]).strip().lower()
+                if "tts_voice" in voice_cfg:
+                    self.voice.tts.default_voice = normalize_voice_id(voice_cfg["tts_voice"])
+                if "tts_speed" in voice_cfg:
+                    self.voice.tts.default_speed = resolve_speed(float(voice_cfg["tts_speed"]))
+                if "stt_device" in voice_cfg and hasattr(self.voice, "stt"):
+                    self.voice.stt.device = str(voice_cfg["stt_device"]).strip().lower()
 
         # Update Memory settings
         mem_cfg = new_config.get("memory", {})
@@ -1277,9 +1314,9 @@ class AgentLoop:
         clean_text = (text or "").strip()
         if not clean_text or not self._should_auto_speak():
             return
-        tts = getattr(getattr(self.voice, "tts", None), "is_available", True)
-        if tts is False:
-            logger.warning("Auto-speak skipped: Kokoro TTS is not available.")
+        tts_provider = getattr(self.voice, "tts_provider", None) or getattr(self.voice, "tts", None)
+        if not tts_provider or getattr(tts_provider, "is_available", True) is False:
+            logger.warning("Auto-speak skipped: TTS provider is not available.")
             return
         logger.info("Speaking chat response via progressive TTS.")
         speak_response = getattr(self.voice, "speak_response", None)
@@ -2000,6 +2037,15 @@ PRIMARY JOB: {job_name} ({job_id})
         run_token = current_run.set(run)
         model_token = model_run_id.set(run.run_id)
         recall_token = recall_binding.set(RecallBinding(conversation_id=conv_id))
+        self.telemetry.update(
+            is_active=True,
+            task_id=run.run_id,
+            goal=user_goal,
+            step_number=0,
+            step_ceiling=step_ceiling,
+            start_time=time.time(),
+            status_label="Starting task...",
+        )
         try:
             self.compute_policy.touch_user_activity()
             self._reset_model_abort()
@@ -2029,6 +2075,7 @@ PRIMARY JOB: {job_name} ({job_id})
                 speak_summary=speak_summary,
             )
         finally:
+            self.telemetry.reset()
             current_run.reset(run_token)
             model_run_id.reset(model_token)
             recall_binding.reset(recall_token)
@@ -2162,6 +2209,28 @@ PRIMARY JOB: {job_name} ({job_id})
             step_start_time = time.monotonic()
             logger.info("=== Cycle Step %d / %d ===", step, step_ceiling)
             self._emit("on_step", step, step_ceiling)
+            self.telemetry.update(
+                step_number=step,
+                status_label=f"Step {step}/{step_ceiling}: Reasoning...",
+            )
+
+            # Drain any mid-run steering directives from user / intercom
+            steering_directives = self.drain_steering_queue()
+            if steering_directives:
+                formatted_steering = "\n".join(f"- {d}" for d in steering_directives)
+                directive_content = (
+                    f"[USER MID-RUN STEERING DIRECTIVE]:\n{formatted_steering}\n\n"
+                    "Please adapt your plan immediately to follow these user instructions."
+                )
+                messages.append({"role": "user", "content": directive_content})
+                logger.info(
+                    "Injected %d user steering directive(s) into step %d: %s",
+                    len(steering_directives),
+                    step,
+                    steering_directives,
+                )
+                self.telemetry.update(status_label=f"Applying steering: {steering_directives[-1][:50]}")
+                self._emit("on_thought", f"[Steering Directive Received]: {steering_directives[-1]}")
 
             # 1. Sense emergency kill switch or user cancellation
             if self.kill_switch.is_triggered():
@@ -2247,6 +2316,14 @@ PRIMARY JOB: {job_name} ({job_id})
                 logger.info("[Thinking]: %s", response.thinking)
                 self._emit("on_thought", response.thinking)
                 turn_thoughts.append(response.thinking)
+                self.telemetry.update(
+                    latest_thought=response.thinking[:400],
+                    status_label=f"Reasoning: {response.thinking[:60]}...",
+                )
+            elif response.content:
+                self.telemetry.update(
+                    latest_thought=response.content[:400],
+                )
 
             # Record assistant response. Secret values are stripped before they enter history.
             self._redact_secret_tool_args(response.tool_calls)
@@ -2359,6 +2436,11 @@ PRIMARY JOB: {job_name} ({job_id})
                     break
                 executed_tools.append({"name": tc.name, "arguments": tc.arguments})
                 self._emit("on_tool_start", tc.name, tc.arguments)
+                self.telemetry.update(
+                    active_tool=tc.name,
+                    active_tool_args=tc.arguments,
+                    status_label=f"Executing {tc.name}",
+                )
                 try:
                     tool_result, is_finish = self._dispatch_tool(tc)
                 except Exception as exc:
@@ -2369,6 +2451,12 @@ PRIMARY JOB: {job_name} ({job_id})
                     }
                     is_finish = False
                 self._emit("on_tool_end", tc.name, tool_result)
+                self.telemetry.update(
+                    active_tool=None,
+                    active_tool_args=None,
+                    last_action_result=str(tool_result)[:300],
+                    status_label=f"Completed {tc.name}",
+                )
                 executed_observations.append(tool_result)
                 turn_actions.append(self._trace_action(tc.name, tc.arguments, tool_result))
                 if is_finish:
@@ -2530,12 +2618,56 @@ PRIMARY JOB: {job_name} ({job_id})
             redacted["keys"] = sorted(secret_values)
             tc.arguments = redacted
 
+    def _handle_review_intercom_history(self, limit: int = 10) -> Dict[str, Any]:
+        """Fetch recent conversation messages and agreements from the Intercom sidecar channel."""
+        cid = self.active_conversation_id
+        if not cid or not self.conversation_store:
+            return {
+                "status": "empty",
+                "message": "No active conversation or conversation store available.",
+                "messages": [],
+            }
+        try:
+            if hasattr(self.conversation_store, "get_intercom_messages"):
+                raw_msgs = self.conversation_store.get_intercom_messages(cid, limit=limit)
+            else:
+                raw_msgs = self.conversation_store.get_messages(cid)
+                raw_msgs = [m for m in raw_msgs if m.get("role") in ("user", "assistant")][-limit:]
+
+            if not raw_msgs:
+                return {
+                    "status": "empty",
+                    "message": "No Intercom conversation records found for this conversation.",
+                    "messages": [],
+                }
+
+            formatted = []
+            for m in raw_msgs:
+                role = str(m.get("role", "unknown")).upper()
+                content = str(m.get("content") or "").strip()
+                formatted.append(f"{role}: {content}")
+
+            return {
+                "status": "success",
+                "count": len(formatted),
+                "summary": "\n".join(formatted),
+                "messages": raw_msgs,
+            }
+        except Exception as exc:
+            logger.warning("Failed to retrieve intercom history: %s", exc)
+            return {"status": "error", "error": str(exc), "messages": []}
+
     def _dispatch_tool(self, tool_call: ToolCall) -> tuple[Dict[str, Any], bool]:
         """Dispatch a single tool call to the action or perception engine."""
         self._redact_secret_tool_args([tool_call])
         name = tool_call.name
         args = tool_call.arguments
         logger.info("Dispatching tool '%s' with args: %s", name, args)
+
+        if name == "review_intercom_history":
+            limit = int(args.get("limit") or 10)
+            res = self._handle_review_intercom_history(limit=limit)
+            return res, False
 
         if name == "finish_task":
             # Standalone skills without an active job reset on completion.

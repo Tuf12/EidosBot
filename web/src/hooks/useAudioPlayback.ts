@@ -94,6 +94,25 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
   const pollRef = useRef<number | null>(null);
   const titleRef = useRef('EidosBot');
   const isActualSpeechRef = useRef(false);
+  const isBufferingRef = useRef(false);
+  const activeUtteranceRef = useRef(false);
+  const isPausedRef = useRef(false);
+  const sttActiveRef = useRef(false);
+  const pendingQueueRef = useRef<Array<{ text: string; messageId?: string; voice?: string }>>([]);
+  const startPlaybackRef = useRef<(text: string, messageId?: string, voice?: string) => void>(() => {});
+
+  const setBufferingState = useCallback((val: boolean) => {
+    isBufferingRef.current = val;
+    setIsBuffering(val);
+  }, []);
+
+  const drainNextQueued = useCallback(() => {
+    if (sttActiveRef.current || (activeUtteranceRef.current && !isPausedRef.current)) return false;
+    const next = pendingQueueRef.current.shift();
+    if (!next) return false;
+    startPlaybackRef.current(next.text, next.messageId, next.voice);
+    return true;
+  }, []);
 
   const ensureAudio = useCallback(() => {
     if (audioRef.current) return audioRef.current;
@@ -125,7 +144,9 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
 
     audio.onplaying = () => {
       if (!isActualSpeechRef.current) return;
-      setIsBuffering(false);
+      activeUtteranceRef.current = true;
+      isPausedRef.current = false;
+      setBufferingState(false);
       setIsPlaying(true);
       setIsPaused(false);
       publishMedia('playing');
@@ -134,6 +155,7 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
     audio.onpause = () => {
       if (!isActualSpeechRef.current) return;
       if (audio.ended) return;
+      isPausedRef.current = true;
       setIsPlaying(false);
       setIsPaused(true);
       publishMedia('paused');
@@ -142,18 +164,25 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
     audio.onwaiting = () => {
       if (!isActualSpeechRef.current) return;
       if (!audio.paused && !audio.ended) {
-        setIsBuffering(true);
+        setBufferingState(true);
       }
     };
 
     audio.onended = () => {
       if (!isActualSpeechRef.current) return;
+      activeUtteranceRef.current = false;
+      isPausedRef.current = true;
       setIsPlaying(false);
       setIsPaused(true);
-      setIsBuffering(false);
+      setBufferingState(false);
       const total = durationRef.current || audio.duration || positionRef.current;
       setPosition(total);
       positionRef.current = total;
+
+      // If another utterance (e.g. Worker or Intercom) is queued, play it next
+      if (drainNextQueued()) {
+        return;
+      }
 
       // Switch to the saved /file endpoint so all future seeks / replay are instant on the completed file
       const sid = sessionRef.current;
@@ -166,7 +195,7 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
 
     audio.onerror = () => {
       if (!isActualSpeechRef.current) return;
-      setIsBuffering(false);
+      setBufferingState(false);
       const sid = sessionRef.current;
       // If live stream had an issue, try falling back to the saved file
       if (sid && !audio.src.includes('/file') && durationRef.current > 0) {
@@ -174,7 +203,10 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
         void audio.play().catch(() => {});
         return;
       }
-      setPlaybackError('Could not play audio. Tap Play to try again.');
+      activeUtteranceRef.current = false;
+      if (!drainNextQueued()) {
+        setPlaybackError('Could not play audio. Tap Play to try again.');
+      }
     };
 
     document.body.appendChild(audio);
@@ -250,15 +282,17 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
           titleRef.current = meta.title;
         }
         if (meta.error) {
+          activeUtteranceRef.current = false;
           setPlaybackError(meta.error);
-          setIsBuffering(false);
+          setBufferingState(false);
           stopPolling();
+          drainNextQueued();
           return;
         }
 
         if (meta.complete) {
           stopPolling();
-          setIsBuffering(false);
+          setBufferingState(false);
           if (typeof meta.duration === 'number' && meta.duration > 0) {
             durationRef.current = meta.duration;
             setDuration(meta.duration);
@@ -275,7 +309,11 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
   // Pre-arm mobile audio element on user tap without any network latency or dead air
   const armBackgroundPlayback = useCallback(() => {
     const audio = ensureAudio();
-    if (isActualSpeechRef.current && audio && !audio.paused && !audio.ended) {
+    if (
+      sttActiveRef.current ||
+      (activeUtteranceRef.current && !isPausedRef.current) ||
+      (isActualSpeechRef.current && audio && !audio.paused && !audio.ended)
+    ) {
       return;
     }
     try {
@@ -287,7 +325,7 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
   }, [ensureAudio]);
 
   const releaseBackgroundArm = useCallback(() => {
-    if (!isActualSpeechRef.current) {
+    if (!isActualSpeechRef.current && !activeUtteranceRef.current) {
       const audio = audioRef.current;
       if (audio) {
         audio.pause();
@@ -296,7 +334,7 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
     }
   }, []);
 
-  const playText = useCallback(
+  const startNewPlayback = useCallback(
     (text: string, messageId?: string, voice?: string) => {
       const clean = cleanSpeechText(text);
       if (!clean) return;
@@ -304,22 +342,6 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
 
       setPlaybackSessionType();
       const audio = ensureAudio();
-
-      // If user clicked read-aloud on the currently active audio:
-      if (messageId && messageId === messageIdRef.current && sessionRef.current) {
-        if (!audio.paused && !audio.ended) {
-          audio.pause();
-          return;
-        }
-        // If finished or near end, rewind to start and replay
-        if (audio.ended || (audio.currentTime >= (audio.duration || 1) - 0.3)) {
-          audio.currentTime = 0;
-        }
-        void audio.play().catch(() => {
-          setPlaybackError('Playback was blocked. Tap Play to listen.');
-        });
-        return;
-      }
 
       // Starting NEW audio: cancel old session and stop polling
       if (sessionRef.current) {
@@ -331,6 +353,8 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
       sessionRef.current = id;
       messageIdRef.current = messageId || null;
       isActualSpeechRef.current = true;
+      activeUtteranceRef.current = true;
+      isPausedRef.current = false;
       cuesRef.current = [];
       durationRef.current = 0;
       positionRef.current = 0;
@@ -338,7 +362,7 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
       titleRef.current = clipTitle(clean);
       setPlayingMessageId(messageId || null);
       setPlaybackActive(true);
-      setIsBuffering(true);
+      setBufferingState(true);
       setIsPlaying(false);
       setIsPaused(false);
       setPlaybackError(null);
@@ -363,22 +387,123 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
         })
         .catch((err) => {
           if (sessionRef.current === id) {
-            setIsBuffering(false);
+            activeUtteranceRef.current = false;
+            setBufferingState(false);
             setPlaybackError(err instanceof Error ? err.message : 'Could not reach voice server');
+            drainNextQueued();
           }
         });
 
       // 2. Play live stream from 0:00 (starts outputting audio as soon as sentence 1 is synthesized)
       audio.src = liveUrl(id, tokenRef.current);
       void audio.play().catch(() => {
-        setIsBuffering(false);
+        activeUtteranceRef.current = false;
+        isPausedRef.current = true;
+        setBufferingState(false);
         setPlaybackError('Playback was blocked. Tap Play to listen.');
       });
 
       // 3. Poll for metadata and completion
       startPolling(id);
     },
-    [ensureAudio]
+    [ensureAudio, setBufferingState, drainNextQueued]
+  );
+
+  startPlaybackRef.current = startNewPlayback;
+
+  const queueText = useCallback(
+    (text: string, messageId?: string, voice?: string) => {
+      const clean = cleanSpeechText(text);
+      if (!clean) return;
+      const audio = audioRef.current;
+      const isBusy =
+        sttActiveRef.current ||
+        (activeUtteranceRef.current && !isPausedRef.current) ||
+        (isActualSpeechRef.current &&
+          (isBufferingRef.current || Boolean(audio && !audio.paused && !audio.ended)));
+
+      if (isBusy) {
+        if (messageId) {
+          if (messageId === messageIdRef.current) return;
+          if (pendingQueueRef.current.some((item) => item.messageId === messageId)) return;
+        }
+        pendingQueueRef.current.push({ text, messageId, voice });
+        return;
+      }
+
+      startNewPlayback(text, messageId, voice);
+    },
+    [startNewPlayback]
+  );
+
+  const playText = useCallback(
+    (text: string, messageId?: string, voice?: string) => {
+      const clean = cleanSpeechText(text);
+      if (!clean) return;
+      if (voice) voiceRef.current = voice;
+
+      setPlaybackSessionType();
+      const audio = ensureAudio();
+
+      // If user clicked read-aloud on the currently active audio:
+      if (messageId && messageId === messageIdRef.current && sessionRef.current) {
+        if (!audio.paused && !audio.ended) {
+          audio.pause();
+          return;
+        }
+        // If finished or near end, rewind to start and replay
+        if (audio.ended || (audio.currentTime >= (audio.duration || 1) - 0.3)) {
+          audio.currentTime = 0;
+        }
+        activeUtteranceRef.current = true;
+        isPausedRef.current = false;
+        void audio.play().catch(() => {
+          activeUtteranceRef.current = false;
+          isPausedRef.current = true;
+          setPlaybackError('Playback was blocked. Tap Play to listen.');
+        });
+        return;
+      }
+
+      // Queue behind active TTS/STT instead of cutting off active speech
+      if (
+        sttActiveRef.current ||
+        (activeUtteranceRef.current && !isPausedRef.current) ||
+        (isActualSpeechRef.current &&
+          (isBufferingRef.current || Boolean(audio && !audio.paused && !audio.ended)))
+      ) {
+        queueText(text, messageId, voice);
+        return;
+      }
+
+      pendingQueueRef.current = [];
+      startNewPlayback(text, messageId, voice);
+    },
+    [ensureAudio, queueText, startNewPlayback]
+  );
+
+  const setSttActive = useCallback(
+    (active: boolean) => {
+      sttActiveRef.current = active;
+      if (active) {
+        // Stop/pause active TTS on mic start so speakers don't bleed into mic, while keeping pending queue
+        activeUtteranceRef.current = false;
+        isPausedRef.current = true;
+        const audio = audioRef.current;
+        if (isActualSpeechRef.current && audio && !audio.paused && !audio.ended) {
+          audio.pause();
+          setIsPlaying(false);
+          setIsPaused(true);
+          setBufferingState(false);
+          publishMedia('paused');
+        }
+      } else {
+        if (!activeUtteranceRef.current || isPausedRef.current) {
+          drainNextQueued();
+        }
+      }
+    },
+    [setBufferingState, drainNextQueued]
   );
 
   const pauseAudio = useCallback(() => {
@@ -449,6 +574,9 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
   );
 
   const stopAudio = useCallback(() => {
+    pendingQueueRef.current = [];
+    activeUtteranceRef.current = false;
+    isPausedRef.current = true;
     const audio = audioRef.current;
     if (audio) {
       audio.pause();
@@ -458,10 +586,10 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
     setPosition(0);
     setIsPlaying(false);
     setIsPaused(true);
-    setIsBuffering(false);
+    setBufferingState(false);
     // Keep playbackActive = true so the player bar remains visible and the user can replay!
     publishMedia('paused');
-  }, []);
+  }, [setBufferingState]);
 
   const toggleAutoSpeak = useCallback(() => {
     setAutoSpeak((prev) => {
@@ -518,6 +646,8 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
     toggleAutoSpeak,
     playbackError,
     playText,
+    queueText,
+    setSttActive,
     stopAudio,
     pauseAudio,
     resumeAudio,

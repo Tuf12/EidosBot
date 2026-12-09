@@ -35,6 +35,7 @@ export function App() {
     stateDetails,
     isKilled,
     backgroundWork,
+    workerTelemetry,
     jobFocus,
     confirmations,
     messages,
@@ -49,6 +50,9 @@ export function App() {
     startNewChat,
     switchConversation,
     sendPrompt,
+    sendIntercomPrompt,
+    steerTask,
+    promoteIntercomMessage,
     editAndRetry,
     retryNotice,
     clearRetryNotice,
@@ -72,6 +76,8 @@ export function App() {
     toggleAutoSpeak,
     playbackError,
     playText,
+    queueText,
+    setSttActive,
     stopAudio,
     pauseAudio,
     resumeAudio,
@@ -92,45 +98,43 @@ export function App() {
     stopTask();
   };
 
-  const lastSpokenMsgIdRef = useRef<string | null>(null);
+  const spokenMsgIdsRef = useRef<Set<string>>(new Set());
   const initialLoadedRef = useRef<boolean>(false);
 
   // When switching conversations, reset so history of new conversation is seeded
   useEffect(() => {
     initialLoadedRef.current = false;
-    lastSpokenMsgIdRef.current = null;
+    spokenMsgIdsRef.current = new Set();
   }, [conversationId]);
 
-  // Auto-read finished assistant responses if autoSpeak is enabled
+  // Auto-read finished assistant responses (Worker & Intercom queued sequentially)
   useEffect(() => {
     if (messages.length === 0) return;
 
-    // On initial mount or when first loading history, seed the last spoken message ref
-    // so whatever past response is sitting in chat history is NEVER auto-read on open.
+    // On initial mount or when first loading history, seed all existing assistant IDs
+    // so past history is NEVER auto-read on open.
     if (!initialLoadedRef.current) {
       initialLoadedRef.current = true;
-      const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
-      if (lastAssistant) {
-        lastSpokenMsgIdRef.current = lastAssistant.id;
+      for (const m of messages) {
+        if (m.role === 'assistant' && m.id) {
+          spokenMsgIdsRef.current.add(m.id);
+        }
       }
       return;
     }
 
     if (!autoSpeak) return;
 
-    // Find the latest assistant message
-    const latestAssistant = [...messages].reverse().find(
-      (m) => m.role === 'assistant'
-    );
-    if (!latestAssistant) return;
-    if (latestAssistant.isHistorical) return;
-    if (latestAssistant.streaming) return;
-    if (!latestAssistant.content.trim()) return;
-    if (lastSpokenMsgIdRef.current === latestAssistant.id) return;
+    for (const m of messages) {
+      if (m.role !== 'assistant') continue;
+      if (m.isHistorical || m.streaming) continue;
+      if (!m.content.trim()) continue;
+      if (spokenMsgIdsRef.current.has(m.id)) continue;
 
-    lastSpokenMsgIdRef.current = latestAssistant.id;
-    playText(latestAssistant.content, latestAssistant.id);
-  }, [messages, autoSpeak, playText]);
+      spokenMsgIdsRef.current.add(m.id);
+      queueText(m.content, m.id);
+    }
+  }, [messages, autoSpeak, queueText]);
 
   const thisChatBusy = Boolean(conversationId && runningConversationIds.includes(conversationId));
   const globalBusy = ['thinking', 'executing', 'perceiving'].includes(agentState.toLowerCase());
@@ -220,6 +224,12 @@ export function App() {
             onRefreshSync={refreshSync}
             isSyncing={isSyncing}
             onRecordingChange={setIsRecording}
+            onSttActiveChange={setSttActive}
+            workerTelemetry={workerTelemetry}
+            onSendIntercom={sendIntercomPrompt}
+            onSteerTask={steerTask}
+            onPromoteIntercom={promoteIntercomMessage}
+            onViewScreen={() => setActiveTab('screen')}
           />
         </div>
 

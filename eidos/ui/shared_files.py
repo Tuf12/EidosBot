@@ -1,4 +1,4 @@
-"""PyQt6 Collapsible Artifacts and Shared Files pull-out widget and preview dialog for desktop status pill."""
+"""PyQt6 Collapsible and vertically resizable Artifacts and Shared Files pull-out drawer and preview dialog for desktop status pill."""
 
 import html
 import logging
@@ -123,8 +123,68 @@ def open_containing_folder(file_path: str) -> bool:
         return False
 
 
+class _PulloutResizeHandle(QFrame):
+    """Draggable top resize handle for the slide-up drawer."""
+
+    drag_started = pyqtSignal()
+    drag_moved = pyqtSignal(int)
+    maximize_requested = pyqtSignal()
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._dragging = False
+        self._start_y = 0
+        self.setFixedHeight(8)
+        self.setCursor(Qt.CursorShape.SizeVerCursor)
+        self.setToolTip("Drag up/down to resize slide-up drawer (double-click to toggle maximize/restore)")
+        self.setStyleSheet(
+            "QFrame { background-color: #21222c; border-top: 1px solid #44475a; border-radius: 4px; } "
+            "QFrame:hover { background-color: #282a36; border-top: 2px solid #bd93f9; }"
+        )
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 1, 0, 1)
+        grip = QFrame(self)
+        grip.setFixedSize(44, 3)
+        grip.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        grip.setStyleSheet("background-color: #6272a4; border-radius: 1px;")
+        row.addStretch()
+        row.addWidget(grip)
+        row.addStretch()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._start_y = int(event.globalPosition().y())
+            self.drag_started.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            dy = int(event.globalPosition().y()) - self._start_y
+            self.drag_moved.emit(dy)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.maximize_requested.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
 class ArtifactPreviewDialog(QDialog):
-    """Rich modal preview dialog for viewing markdown, code, images, and text artifacts."""
+    """Fully resizable modal preview dialog for viewing markdown, code, images, and text artifacts."""
 
     signal_replay_tts = pyqtSignal(str)
 
@@ -141,9 +201,16 @@ class ArtifactPreviewDialog(QDialog):
         ext = Path(file_path or name).suffix.lower()
 
         self.setWindowTitle(f"EidosBot Artifact - {name}")
-        self.setMinimumSize(700, 520)
-        self.resize(760, 580)
-        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        self.setMinimumSize(450, 320)
+        self.resize(800, 600)
+        self.setSizeGripEnabled(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowMinMaxButtonsHint
+            | Qt.WindowType.WindowCloseButtonHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
         self.setStyleSheet(
             f"QDialog {{ background-color: #1e1f29; color: #f8f8f2; }}\n{GLOBAL_TOOLTIP_STYLE}"
         )
@@ -214,6 +281,12 @@ class ArtifactPreviewDialog(QDialog):
         self.btn_copy.clicked.connect(self._on_copy_path)
         header_bar.addWidget(self.btn_copy)
 
+        self.btn_max = QPushButton("⤢")
+        self.btn_max.setStyleSheet(btn_style)
+        self.btn_max.setToolTip("Toggle maximize / restore window")
+        self.btn_max.clicked.connect(self._toggle_max)
+        header_bar.addWidget(self.btn_max)
+
         self.btn_close = QPushButton("✕")
         self.btn_close.setStyleSheet(
             "QPushButton { background-color: #282a36; color: #ff5555; font-weight: bold; "
@@ -243,9 +316,8 @@ class ArtifactPreviewDialog(QDialog):
             img_lbl = QLabel()
             pix = QPixmap(file_path)
             if not pix.isNull():
-                if pix.width() > 700 or pix.height() > 500:
-                    pix = pix.scaled(700, 500, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
                 img_lbl.setPixmap(pix)
+                img_lbl.setScaledContents(False)
             else:
                 img_lbl.setText("Failed to load image preview.")
                 img_lbl.setStyleSheet("color: #ff5555;")
@@ -291,6 +363,14 @@ class ArtifactPreviewDialog(QDialog):
             fallback.setAlignment(Qt.AlignmentFlag.AlignCenter)
             layout.addWidget(fallback, stretch=1)
 
+    def _toggle_max(self):
+        if self.isMaximized():
+            self.showNormal()
+            self.btn_max.setText("⤢")
+        else:
+            self.showMaximized()
+            self.btn_max.setText("⤡")
+
     def _on_read_aloud(self):
         file_path = str(self.record.get("path") or "")
         name = str(self.record.get("name") or "File")
@@ -316,7 +396,7 @@ class ArtifactPreviewDialog(QDialog):
 
 
 class SharedFilesPulloutWidget(QFrame):
-    """Collapsible pull-out drawer displaying conversation artifacts and shared files."""
+    """Collapsible and vertically resizable pull-out drawer displaying conversation artifacts with inline previews."""
 
     signal_open_file = pyqtSignal(str)
     signal_open_folder = pyqtSignal(str)
@@ -324,12 +404,19 @@ class SharedFilesPulloutWidget(QFrame):
     signal_replay_tts = pyqtSignal(str)
     signal_copy_path = pyqtSignal(str)
     signal_count_changed = pyqtSignal(int)
+    height_changed = pyqtSignal()
+
+    DEFAULT_HEIGHT = 220
+    MIN_HEIGHT = 90
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._files: List[Dict[str, Any]] = []
         self._collapsed: bool = False
         self._active_playing_file_id: str = ""
+        self._drawer_height: int = self.DEFAULT_HEIGHT
+        self._drag_start_height: int = self.DEFAULT_HEIGHT
+        self._pre_max_height: Optional[int] = None
         self.setObjectName("SharedFilesPullout")
         self._init_ui()
 
@@ -344,19 +431,45 @@ class SharedFilesPulloutWidget(QFrame):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Header Toggle Button
-        self.header_btn = QPushButton(self)
+        # 1. Draggable Top Resize Handle
+        self.resize_handle = _PulloutResizeHandle(self)
+        self.resize_handle.drag_started.connect(self._on_resize_started)
+        self.resize_handle.drag_moved.connect(self._on_resize_moved)
+        self.resize_handle.maximize_requested.connect(self.toggle_maximize)
+        layout.addWidget(self.resize_handle)
+
+        # 2. Header Bar with Toggle and Maximize Controls
+        self.header_bar = QWidget(self)
+        self.header_bar.setStyleSheet("background-color: transparent;")
+        header_layout = QHBoxLayout(self.header_bar)
+        header_layout.setContentsMargins(0, 0, 4, 0)
+        header_layout.setSpacing(4)
+
+        self.header_btn = QPushButton(self.header_bar)
         self.header_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.header_btn.setStyleSheet(
             "QPushButton { background-color: #282a36; color: #bd93f9; border: none; "
-            "border-top-left-radius: 8px; border-top-right-radius: 8px; "
+            "border-top-left-radius: 6px; border-top-right-radius: 6px; "
             "padding: 5px 10px; font-size: 11px; font-weight: bold; text-align: left; } "
             "QPushButton:hover { background-color: #383a59; color: #f8f8f2; }"
         )
         self.header_btn.clicked.connect(self.toggle_expanded)
-        layout.addWidget(self.header_btn)
+        header_layout.addWidget(self.header_btn, stretch=1)
 
-        # Scrollable File List Container
+        self.btn_maximize = QPushButton("⤢", self.header_bar)
+        self.btn_maximize.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_maximize.setToolTip("Maximize slide-up drawer height (or restore)")
+        self.btn_maximize.setStyleSheet(
+            "QPushButton { background-color: #282a36; color: #8be9fd; border: 1px solid #44475a; "
+            "border-radius: 4px; padding: 2px 7px; font-size: 11px; font-weight: bold; } "
+            "QPushButton:hover { background-color: #44475a; color: #50fa7b; border-color: #50fa7b; }"
+        )
+        self.btn_maximize.clicked.connect(self.toggle_maximize)
+        header_layout.addWidget(self.btn_maximize)
+
+        layout.addWidget(self.header_bar)
+
+        # 3. Scrollable File List Container
         self.scroll_area = QScrollArea(self)
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
@@ -366,13 +479,13 @@ class SharedFilesPulloutWidget(QFrame):
             "QScrollBar::handle:vertical { background: #44475a; border-radius: 4px; min-height: 20px; } "
             "QScrollBar::handle:vertical:hover { background: #6272a4; }"
         )
-        self.scroll_area.setMaximumHeight(160)
+        self.scroll_area.setFixedHeight(self._drawer_height)
 
         self.list_container = QWidget()
         self.list_container.setStyleSheet("background-color: transparent;")
         self.list_layout = QVBoxLayout(self.list_container)
         self.list_layout.setContentsMargins(4, 2, 4, 4)
-        self.list_layout.setSpacing(3)
+        self.list_layout.setSpacing(4)
 
         self.scroll_area.setWidget(self.list_container)
         layout.addWidget(self.scroll_area)
@@ -381,34 +494,84 @@ class SharedFilesPulloutWidget(QFrame):
         self.setVisible(False)
         self._update_header()
 
+    def _max_drawer_height(self) -> int:
+        parent = self.parentWidget()
+        if parent is not None and parent.isVisible() and parent.height() > 160:
+            # Leave space for chat header bar and at least minimal chat history
+            return max(self.MIN_HEIGHT, parent.height() - 110)
+        win = self.window()
+        if win is not None and win.isVisible() and win.height() > 360:
+            return max(self.MIN_HEIGHT, win.height() - 220)
+        return 450
+
+    def _on_resize_started(self) -> None:
+        self._drag_start_height = self._drawer_height
+
+    def _on_resize_moved(self, dy: int) -> None:
+        # Dragging upwards (negative dy) increases height in bottom slide-up
+        new_h = max(self.MIN_HEIGHT, min(self._max_drawer_height(), self._drag_start_height - dy))
+        if new_h != self._drawer_height:
+            self._set_drawer_height(new_h)
+
+    def _set_drawer_height(self, h: int) -> None:
+        self._drawer_height = h
+        self.scroll_area.setFixedHeight(h)
+        is_max = abs(self._drawer_height - self._max_drawer_height()) < 12
+        self.btn_maximize.setText("⤡" if is_max else "⤢")
+        self.btn_maximize.setToolTip("Restore slide-up drawer height" if is_max else "Maximize slide-up drawer height")
+        self.height_changed.emit()
+
+    def toggle_maximize(self) -> None:
+        """Toggle slide-up drawer between full available height and default height."""
+        if self._collapsed:
+            self.expand()
+        max_h = self._max_drawer_height()
+        is_max = abs(self._drawer_height - max_h) < 12
+        if is_max:
+            restore_h = self._pre_max_height or self.DEFAULT_HEIGHT
+            self._set_drawer_height(min(restore_h, max_h))
+        else:
+            self._pre_max_height = self._drawer_height
+            self._set_drawer_height(max_h)
+
     def _update_header(self):
         count = len(self._files)
         chevron = "▼" if not self._collapsed else "▶"
         noun = "artifact" if count == 1 else "artifacts"
         self.header_btn.setText(f"{chevron}  📦 Shared files ({count} {noun})")
         self.header_btn.setToolTip(
-            f"{count} {noun} available in this conversation. Click to {'collapse' if not self._collapsed else 'expand'}."
+            f"{count} {noun} available in this conversation. Click to {'collapse' if not self._collapsed else 'expand'} (drag top handle to resize)."
         )
 
     def toggle_expanded(self):
         """Toggle expanded / collapsed drawer state."""
         self._collapsed = not self._collapsed
         self.scroll_area.setVisible(not self._collapsed)
+        self.resize_handle.setVisible(not self._collapsed)
+        self.btn_maximize.setVisible(not self._collapsed)
         self._update_header()
+        self.height_changed.emit()
 
     def expand(self):
         """Ensure pull-out drawer is expanded."""
         if self._collapsed:
             self._collapsed = False
             self.scroll_area.setVisible(True)
+            self.resize_handle.setVisible(True)
+            self.btn_maximize.setVisible(True)
+            self.scroll_area.setFixedHeight(self._drawer_height)
             self._update_header()
+            self.height_changed.emit()
 
     def collapse(self):
         """Collapse drawer to header bar only."""
         if not self._collapsed:
             self._collapsed = True
             self.scroll_area.setVisible(False)
+            self.resize_handle.setVisible(False)
+            self.btn_maximize.setVisible(False)
             self._update_header()
+            self.height_changed.emit()
 
     def is_expanded(self) -> bool:
         return not self._collapsed
@@ -422,6 +585,8 @@ class SharedFilesPulloutWidget(QFrame):
         self._rebuild_list()
         self.signal_count_changed.emit(len(self._files))
         self.setVisible(len(self._files) > 0)
+        if self._files and not self._collapsed:
+            self.scroll_area.setFixedHeight(self._drawer_height)
 
     def add_file(self, file_record: Dict[str, Any]):
         """Add or update single file record and ensure drawer is visible."""
@@ -467,6 +632,7 @@ class SharedFilesPulloutWidget(QFrame):
         direction = str(rec.get("direction") or "bot")
         missing = bool(rec.get("missing")) or not os.path.isfile(file_path)
         mime = str(rec.get("mime") or "")
+        ext = Path(file_path or name).suffix.lower()
 
         card = QFrame(self.list_container)
         card.setStyleSheet(
@@ -474,8 +640,13 @@ class SharedFilesPulloutWidget(QFrame):
             "QFrame:hover { border-color: #bd93f9; }"
         )
 
-        h_layout = QHBoxLayout(card)
-        h_layout.setContentsMargins(6, 4, 6, 4)
+        card_vlayout = QVBoxLayout(card)
+        card_vlayout.setContentsMargins(4, 4, 4, 4)
+        card_vlayout.setSpacing(4)
+
+        # Header Row
+        h_layout = QHBoxLayout()
+        h_layout.setContentsMargins(2, 0, 2, 0)
         h_layout.setSpacing(6)
 
         # File kind icon
@@ -491,7 +662,7 @@ class SharedFilesPulloutWidget(QFrame):
 
         name_lbl = QLabel(name)
         name_lbl.setStyleSheet("font-size: 11px; font-weight: bold; color: #f8f8f2;")
-        name_lbl.setToolTip(file_path)
+        name_lbl.setToolTip(f"{file_path}\n(Double-click card to toggle inline preview)")
         info_layout.addWidget(name_lbl)
 
         dir_str = "You sent" if direction == "user" else "From Eidos"
@@ -525,14 +696,24 @@ class SharedFilesPulloutWidget(QFrame):
             btn_tts.clicked.connect(lambda _, p=file_path, n=name: self._speak_file(p, n))
             h_layout.addWidget(btn_tts)
 
-        # 2. Preview button
-        btn_view = QPushButton("👁️")
-        btn_view.setStyleSheet(btn_style)
-        btn_view.setToolTip("Preview artifact in dialog")
-        btn_view.clicked.connect(lambda _, r=rec: self._preview_file(r))
+        # 2. Inline Preview Toggle Button
+        btn_view = QPushButton("👁️ Preview")
+        btn_view.setStyleSheet(
+            "QPushButton { background-color: #282a36; color: #8be9fd; font-weight: 600; "
+            "border: 1px solid #44475a; border-radius: 4px; padding: 2px 7px; font-size: 11px; } "
+            "QPushButton:hover { background-color: #44475a; color: #50fa7b; border-color: #50fa7b; }"
+        )
+        btn_view.setToolTip("Toggle inline preview of content inside this drawer")
         h_layout.addWidget(btn_view)
 
-        # 3. Open in native app button
+        # 3. Pop Out to separate resizable window
+        btn_popout = QPushButton("↗")
+        btn_popout.setStyleSheet(btn_style)
+        btn_popout.setToolTip("Open in detached resizable preview window")
+        btn_popout.clicked.connect(lambda _, r=rec: self._preview_file(r))
+        h_layout.addWidget(btn_popout)
+
+        # 4. Open in native app button
         btn_open = QPushButton("📂")
         btn_open.setStyleSheet(btn_style)
         btn_open.setToolTip("Open in default system application")
@@ -540,7 +721,7 @@ class SharedFilesPulloutWidget(QFrame):
         btn_open.clicked.connect(lambda _, p=file_path: self.signal_open_file.emit(p))
         h_layout.addWidget(btn_open)
 
-        # 4. Containing folder button
+        # 5. Containing folder button
         btn_folder = QPushButton("📁")
         btn_folder.setStyleSheet(btn_style)
         btn_folder.setToolTip("Show containing folder")
@@ -548,14 +729,127 @@ class SharedFilesPulloutWidget(QFrame):
         btn_folder.clicked.connect(lambda _, p=file_path: self.signal_open_folder.emit(p))
         h_layout.addWidget(btn_folder)
 
-        # 5. Copy path button
+        # 6. Copy path button
         btn_copy = QPushButton("📋")
         btn_copy.setStyleSheet(btn_style)
         btn_copy.setToolTip("Copy file path to clipboard")
         btn_copy.clicked.connect(lambda _, p=file_path, b=btn_copy: self._copy_path(p, b))
         h_layout.addWidget(btn_copy)
 
+        card_vlayout.addLayout(h_layout)
+
+        # Inline Preview Container
+        preview_box = QFrame(card)
+        preview_box.setStyleSheet(
+            "QFrame { background-color: #161720; border: 1px solid #44475a; border-radius: 4px; margin-top: 3px; }"
+        )
+        preview_vlayout = QVBoxLayout(preview_box)
+        preview_vlayout.setContentsMargins(6, 6, 6, 6)
+        preview_vlayout.setSpacing(4)
+        preview_box.setVisible(False)
+
+        loaded = [False]
+
+        def _toggle_inline():
+            new_vis = not preview_box.isVisible()
+            if new_vis and not loaded[0]:
+                loaded[0] = True
+                self._populate_inline_preview(preview_vlayout, file_path, name, mime, ext, missing)
+            preview_box.setVisible(new_vis)
+            btn_view.setText("👁️ Hide" if new_vis else "👁️ Preview")
+            btn_view.setStyleSheet(
+                "QPushButton { background-color: #44475a; color: #50fa7b; font-weight: bold; "
+                "border: 1px solid #50fa7b; border-radius: 4px; padding: 2px 7px; font-size: 11px; }"
+                if new_vis else
+                "QPushButton { background-color: #282a36; color: #8be9fd; font-weight: 600; "
+                "border: 1px solid #44475a; border-radius: 4px; padding: 2px 7px; font-size: 11px; } "
+                "QPushButton:hover { background-color: #44475a; color: #50fa7b; border-color: #50fa7b; }"
+            )
+            # If the drawer is currently shorter than comfortable for viewing preview, expand it
+            if new_vis and self._drawer_height < 280:
+                self._set_drawer_height(min(self._max_drawer_height(), 320))
+            self.height_changed.emit()
+
+        btn_view.clicked.connect(_toggle_inline)
+
+        # Allow double clicking card to toggle inline preview
+        def _on_card_double_click(event):
+            if event.button() == Qt.MouseButton.LeftButton:
+                _toggle_inline()
+                event.accept()
+                return
+            QFrame.mouseDoubleClickEvent(card, event)
+
+        card.mouseDoubleClickEvent = _on_card_double_click
+
+        card_vlayout.addWidget(preview_box)
         return card
+
+    def _populate_inline_preview(
+        self,
+        layout: QVBoxLayout,
+        file_path: str,
+        name: str,
+        mime: str,
+        ext: str,
+        missing: bool,
+    ):
+        """Construct inline content preview inside the card."""
+        if missing or not os.path.isfile(file_path):
+            lbl = QLabel(f"File not found on disk at: {file_path}")
+            lbl.setStyleSheet("color: #ff5555; font-size: 11px; padding: 6px;")
+            layout.addWidget(lbl)
+            return
+
+        if ext in (".md", ".markdown"):
+            browser = QTextBrowser()
+            browser.setStyleSheet(
+                "QTextBrowser { background-color: #12131a; color: #f8f8f2; "
+                "border: 1px solid #282a36; border-radius: 4px; padding: 8px; font-size: 12px; }"
+            )
+            browser.setOpenExternalLinks(True)
+            browser.setFixedHeight(180)
+            try:
+                raw_text = Path(file_path).read_text(encoding="utf-8", errors="replace")
+                browser.setMarkdown(raw_text)
+            except Exception as exc:
+                browser.setPlainText(f"Error reading file: {exc}")
+            layout.addWidget(browser)
+
+        elif ext in TEXT_EXTENSIONS:
+            editor = QPlainTextEdit()
+            editor.setReadOnly(True)
+            editor.setStyleSheet(
+                "QPlainTextEdit { background-color: #12131a; color: #f8f8f2; "
+                "border: 1px solid #282a36; border-radius: 4px; padding: 6px; "
+                "font-family: monospace; font-size: 11px; }"
+            )
+            editor.setFixedHeight(160)
+            try:
+                raw_text = Path(file_path).read_text(encoding="utf-8", errors="replace")
+                editor.setPlainText(raw_text)
+            except Exception as exc:
+                editor.setPlainText(f"Error reading file: {exc}")
+            layout.addWidget(editor)
+
+        elif ext in IMAGE_EXTENSIONS:
+            img_lbl = QLabel()
+            img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            pix = QPixmap(file_path)
+            if not pix.isNull():
+                scaled = pix.scaled(400, 200, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                img_lbl.setPixmap(scaled)
+            else:
+                img_lbl.setText("Image preview unavailable.")
+                img_lbl.setStyleSheet("color: #ff5555; font-size: 11px;")
+            layout.addWidget(img_lbl)
+
+        else:
+            fallback = QLabel(
+                f"Binary/media artifact ({mime or ext}). Click '📂' to launch in your default desktop viewer."
+            )
+            fallback.setStyleSheet("color: #6272a4; font-size: 11px; padding: 8px;")
+            layout.addWidget(fallback)
 
     def _speak_file(self, file_path: str, file_name: str):
         text = extract_file_speech_text(file_path, file_name)

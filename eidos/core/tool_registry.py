@@ -479,6 +479,26 @@ class ToolRegistry:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "review_intercom_history",
+                "description": (
+                    "Review recent conversation messages and agreements from the Intercom sidecar channel. "
+                    "Use this when the user mentions having discussed something in chat or intercom, "
+                    "or asks to implement what was brainstormed or agreed upon."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum number of recent Intercom messages to retrieve (default: 10).",
+                        }
+                    },
+                },
+            },
+        },
     ]
 
     SPECIALIZED_TOOLS: Dict[str, Dict[str, Any]] = {

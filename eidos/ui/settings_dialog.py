@@ -41,7 +41,6 @@ from eidos.models.meta_client import (
 )
 from eidos.models.ollama_client import OllamaClient
 from eidos.ui.profile_onboarding_dialog import ProfileOnboardingDialog
-from eidos.voice.tts import KokoroTTS
 
 logger = logging.getLogger(__name__)
 
@@ -439,9 +438,10 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(14)
 
-        voice_group = QGroupBox("Text-to-Speech (Kokoro-82M)")
+        # TTS Configuration
+        voice_group = QGroupBox("Text-to-Speech (TTS)")
         voice_layout = QVBoxLayout(voice_group)
-        voice_layout.setSpacing(10)
+        voice_layout.setSpacing(8)
 
         self.chk_voice_enabled = QCheckBox("Enable voice subsystem (push-to-talk + TTS playback)")
         self.chk_voice_enabled.setStyleSheet("color: #f8f8f2; font-size: 13px;")
@@ -456,7 +456,21 @@ class SettingsDialog(QDialog):
         voice_layout.addWidget(self.chk_auto_submit)
 
         voice_form = QFormLayout()
-        voice_form.setSpacing(8)
+        voice_form.setSpacing(6)
+
+        self.combo_tts_backend = QComboBox()
+        self.combo_tts_backend.addItems(["native", "openai_compatible"])
+        voice_form.addRow("TTS Backend:", self.combo_tts_backend)
+
+        self.edit_tts_base_url = QLineEdit("http://127.0.0.1:8880/v1")
+        self.edit_tts_base_url.setPlaceholderText("http://127.0.0.1:8880/v1")
+        voice_form.addRow("TTS Base URL:", self.edit_tts_base_url)
+
+        self.edit_tts_api_key = QLineEdit("none")
+        voice_form.addRow("TTS API Key:", self.edit_tts_api_key)
+
+        self.edit_tts_model = QLineEdit("kokoro")
+        voice_form.addRow("TTS Model:", self.edit_tts_model)
 
         self.combo_tts_voice = QComboBox()
         self.combo_tts_voice.setEditable(True)
@@ -476,7 +490,7 @@ class SettingsDialog(QDialog):
         voice_layout.addLayout(voice_form)
 
         tts_test_box = QHBoxLayout()
-        self.btn_test_tts = QPushButton("🔊 Test Speech")
+        self.btn_test_tts = QPushButton("🔊 Test TTS")
         self.btn_test_tts.setStyleSheet(
             "background-color: #6272a4; color: #f8f8f2; padding: 5px 12px; border-radius: 4px;"
         )
@@ -487,20 +501,57 @@ class SettingsDialog(QDialog):
         tts_test_box.addWidget(self.lbl_tts_status, stretch=1)
         voice_layout.addLayout(tts_test_box)
 
+        layout.addWidget(voice_group)
+
+        # STT Configuration
+        stt_group = QGroupBox("Speech-to-Text (STT)")
+        stt_layout = QVBoxLayout(stt_group)
+        stt_layout.setSpacing(8)
+
+        stt_form = QFormLayout()
+        stt_form.setSpacing(6)
+
+        self.combo_stt_backend = QComboBox()
+        self.combo_stt_backend.addItems(["native", "openai_compatible"])
+        stt_form.addRow("STT Backend:", self.combo_stt_backend)
+
+        self.edit_stt_base_url = QLineEdit("http://127.0.0.1:8000/v1")
+        self.edit_stt_base_url.setPlaceholderText("http://127.0.0.1:8000/v1")
+        stt_form.addRow("STT Base URL:", self.edit_stt_base_url)
+
+        self.edit_stt_api_key = QLineEdit("none")
+        stt_form.addRow("STT API Key:", self.edit_stt_api_key)
+
+        self.edit_stt_model = QLineEdit("whisper-large-v3-turbo")
+        stt_form.addRow("STT Model:", self.edit_stt_model)
+
+        stt_layout.addLayout(stt_form)
+
+        stt_test_box = QHBoxLayout()
+        self.btn_test_stt = QPushButton("🎙️ Test STT Endpoint")
+        self.btn_test_stt.setStyleSheet(
+            "background-color: #6272a4; color: #f8f8f2; padding: 5px 12px; border-radius: 4px;"
+        )
+        self.btn_test_stt.clicked.connect(self._test_stt)
+        self.lbl_stt_status = QLabel("")
+        self.lbl_stt_status.setStyleSheet("font-size: 11px;")
+        stt_test_box.addWidget(self.btn_test_stt)
+        stt_test_box.addWidget(self.lbl_stt_status, stretch=1)
+        stt_layout.addLayout(stt_test_box)
+
+        layout.addWidget(stt_group)
+
         voice_hint = QLabel(
-            "When auto-speak is on, Eidos reads each chat reply aloud in short-then-longer clips "
-            "so speech starts a moment after text appears and continues without a long buffer pause. "
-            "Push-to-talk (pill microphone or Ctrl+Alt+Space) transcribes your speech and, with "
-            "auto-send on, immediately starts the next turn."
+            "Speech settings support both local in-process models (Kokoro & Parakeet) and "
+            "OpenAI-compatible speech servers (Kokoro-FastAPI, Faster-Whisper, CosyVoice, etc.). "
+            "Using OpenAI-compatible endpoints with cloud reasoning keeps the GPU dedicated to speech."
         )
         voice_hint.setWordWrap(True)
         voice_hint.setStyleSheet(
             "background-color: #282a36; color: #bfbfbf; border: 1px solid #44475a; "
             "border-radius: 4px; padding: 10px; font-size: 12px;"
         )
-        voice_layout.addWidget(voice_hint)
-
-        layout.addWidget(voice_group)
+        layout.addWidget(voice_hint)
         layout.addStretch()
 
     # -------------------------------------------------------------
@@ -805,11 +856,32 @@ class SettingsDialog(QDialog):
 
         # Voice
         voice_cfg = self.config.get("voice", {})
+        tts_cfg = voice_cfg.get("tts", {})
+        stt_cfg = voice_cfg.get("stt", {})
+
         self.chk_voice_enabled.setChecked(bool(voice_cfg.get("enabled", True)))
         self.chk_auto_speak.setChecked(bool(voice_cfg.get("auto_speak_responses", True)))
         self.chk_auto_submit.setChecked(bool(voice_cfg.get("auto_submit_transcription", True)))
-        self.combo_tts_voice.setEditText(voice_cfg.get("tts_voice", "bm_george"))
-        self.spin_tts_speed.setValue(float(voice_cfg.get("tts_speed", 1.0)))
+
+        # TTS
+        tts_backend = tts_cfg.get("backend", "native")
+        idx_tts = self.combo_tts_backend.findText(tts_backend)
+        if idx_tts >= 0:
+            self.combo_tts_backend.setCurrentIndex(idx_tts)
+        self.edit_tts_base_url.setText(tts_cfg.get("base_url", "http://127.0.0.1:8880/v1"))
+        self.edit_tts_api_key.setText(tts_cfg.get("api_key", "none"))
+        self.edit_tts_model.setText(tts_cfg.get("model", "kokoro"))
+        self.combo_tts_voice.setEditText(tts_cfg.get("voice") or voice_cfg.get("tts_voice", "bm_george"))
+        self.spin_tts_speed.setValue(float(tts_cfg.get("speed") if tts_cfg.get("speed") is not None else voice_cfg.get("tts_speed", 1.0)))
+
+        # STT
+        stt_backend = stt_cfg.get("backend", "native")
+        idx_stt = self.combo_stt_backend.findText(stt_backend)
+        if idx_stt >= 0:
+            self.combo_stt_backend.setCurrentIndex(idx_stt)
+        self.edit_stt_base_url.setText(stt_cfg.get("base_url", "http://127.0.0.1:8000/v1"))
+        self.edit_stt_api_key.setText(stt_cfg.get("api_key", "none"))
+        self.edit_stt_model.setText(stt_cfg.get("model", "whisper-large-v3-turbo"))
 
         # Display
         ui_cfg = self.config.get("ui", {})
@@ -894,8 +966,30 @@ class SettingsDialog(QDialog):
         cfg["voice"]["enabled"] = self.chk_voice_enabled.isChecked()
         cfg["voice"]["auto_speak_responses"] = self.chk_auto_speak.isChecked()
         cfg["voice"]["auto_submit_transcription"] = self.chk_auto_submit.isChecked()
-        cfg["voice"]["tts_voice"] = self.combo_tts_voice.currentText().strip()
-        cfg["voice"]["tts_speed"] = float(self.spin_tts_speed.value())
+
+        tts_voice = self.combo_tts_voice.currentText().strip()
+        tts_speed = float(self.spin_tts_speed.value())
+        tts_backend = self.combo_tts_backend.currentText().strip()
+
+        cfg["voice"]["tts_voice"] = tts_voice
+        cfg["voice"]["tts_speed"] = tts_speed
+
+        cfg["voice"]["tts"] = {
+            "backend": tts_backend,
+            "base_url": self.edit_tts_base_url.text().strip(),
+            "api_key": self.edit_tts_api_key.text().strip(),
+            "model": self.edit_tts_model.text().strip(),
+            "voice": tts_voice,
+            "speed": tts_speed,
+        }
+
+        stt_backend = self.combo_stt_backend.currentText().strip()
+        cfg["voice"]["stt"] = {
+            "backend": stt_backend,
+            "base_url": self.edit_stt_base_url.text().strip(),
+            "api_key": self.edit_stt_api_key.text().strip(),
+            "model": self.edit_stt_model.text().strip(),
+        }
 
         # UI
         if "ui" not in cfg:
@@ -1125,31 +1219,72 @@ class SettingsDialog(QDialog):
             self.lbl_meta_status.setStyleSheet("color: #ff5555; font-size: 11px;")
 
     def _test_tts(self):
-        """Test Kokoro TTS playback with current voice settings."""
-        voice_cfg = self.config.get("voice", {})
-        tts = KokoroTTS(
-            python_path=voice_cfg.get("python_path"),
-            voice_dir=voice_cfg.get("optimalx_voice_dir"),
-            default_voice=self.combo_tts_voice.currentText().strip() or "bm_george",
-            default_speed=float(self.spin_tts_speed.value()),
-            device=voice_cfg.get("device", "cpu"),
-        )
-        if not tts.is_available:
-            self.lbl_tts_status.setText("❌ Kokoro TTS not found (check python_path / optimalx_voice_dir in config.yaml)")
-            self.lbl_tts_status.setStyleSheet("color: #ff5555; font-size: 11px;")
-            return
+        """Test TTS playback using current voice settings (native or OpenAI-compatible)."""
+        tts_backend = self.combo_tts_backend.currentText().strip()
+        tts_voice = self.combo_tts_voice.currentText().strip() or "bm_george"
+        tts_speed = float(self.spin_tts_speed.value())
+        test_cfg = {
+            "voice": {
+                "tts": {
+                    "backend": tts_backend,
+                    "base_url": self.edit_tts_base_url.text().strip(),
+                    "api_key": self.edit_tts_api_key.text().strip(),
+                    "model": self.edit_tts_model.text().strip(),
+                    "voice": tts_voice,
+                    "speed": tts_speed,
+                },
+                "python_path": self.config.get("voice", {}).get("python_path"),
+                "optimalx_voice_dir": self.config.get("voice", {}).get("optimalx_voice_dir"),
+                "device": self.config.get("voice", {}).get("device", "cpu"),
+            }
+        }
+        try:
+            from eidos.voice.factory import create_tts_provider
+            provider = create_tts_provider(test_cfg, fallback_to_native=False)
+            if not provider.is_available:
+                self.lbl_tts_status.setText("❌ TTS provider/endpoint not reachable")
+                self.lbl_tts_status.setStyleSheet("color: #ff5555; font-size: 11px;")
+                return
 
-        ok = tts.speak("Eidos voice test successful.", blocking=True)
-        runtime = getattr(tts, "_voice_runtime", None)
-        path_hint = ""
-        if runtime and runtime.scripts_dir:
-            path_hint = f" ({runtime.python_path})"
-        if ok:
-            self.lbl_tts_status.setText(f"✅ Speech played successfully{path_hint}")
-            self.lbl_tts_status.setStyleSheet("color: #50fa7b; font-size: 11px;")
-        else:
-            self.lbl_tts_status.setText("❌ TTS synthesis or playback failed (check logs)")
+            ok = provider.speak("Eidos voice test successful.", blocking=True)
+            if ok:
+                self.lbl_tts_status.setText(f"✅ Speech played successfully ({tts_backend})")
+                self.lbl_tts_status.setStyleSheet("color: #50fa7b; font-size: 11px;")
+            else:
+                self.lbl_tts_status.setText("❌ TTS synthesis or playback failed (check logs)")
+                self.lbl_tts_status.setStyleSheet("color: #ff5555; font-size: 11px;")
+        except Exception as exc:
+            self.lbl_tts_status.setText(f"❌ Error: {exc}")
             self.lbl_tts_status.setStyleSheet("color: #ff5555; font-size: 11px;")
+
+    def _test_stt(self):
+        """Test STT endpoint availability."""
+        stt_backend = self.combo_stt_backend.currentText().strip()
+        test_cfg = {
+            "voice": {
+                "stt": {
+                    "backend": stt_backend,
+                    "base_url": self.edit_stt_base_url.text().strip(),
+                    "api_key": self.edit_stt_api_key.text().strip(),
+                    "model": self.edit_stt_model.text().strip(),
+                },
+                "python_path": self.config.get("voice", {}).get("python_path"),
+                "optimalx_voice_dir": self.config.get("voice", {}).get("optimalx_voice_dir"),
+                "device": self.config.get("voice", {}).get("stt_device", "cpu"),
+            }
+        }
+        try:
+            from eidos.voice.factory import create_stt_provider
+            provider = create_stt_provider(test_cfg, fallback_to_native=False)
+            if provider.is_available:
+                self.lbl_stt_status.setText(f"✅ STT ready ({stt_backend})")
+                self.lbl_stt_status.setStyleSheet("color: #50fa7b; font-size: 11px;")
+            else:
+                self.lbl_stt_status.setText(f"❌ STT endpoint not reachable ({stt_backend})")
+                self.lbl_stt_status.setStyleSheet("color: #ff5555; font-size: 11px;")
+        except Exception as exc:
+            self.lbl_stt_status.setText(f"❌ Error: {exc}")
+            self.lbl_stt_status.setStyleSheet("color: #ff5555; font-size: 11px;")
 
     def _toggle_tg_token_visibility(self):
         if self.edit_telegram_token.echoMode() == QLineEdit.EchoMode.Password:

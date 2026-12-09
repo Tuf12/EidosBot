@@ -47,15 +47,17 @@ class HUDOverlay(QWidget):
         self._connect_signals()
 
     def _init_window(self):
-        # Configure frameless, stay on top, transparent background, and click-through
+        # Configure frameless, stay on top, transparent background, click-through, and bypass taskbar
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.WindowTransparentForInput
             | Qt.WindowType.Tool
+            | Qt.WindowType.X11BypassWindowManagerHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setWindowTitle("")
 
         # Cover entire primary desktop screen
         screen = self.screen()

@@ -58,6 +58,7 @@ class UIController(QObject):
     signal_remote_model_changed = pyqtSignal(str)
     signal_job_focus_changed = pyqtSignal(object, object)
     signal_file_shared = pyqtSignal(dict)
+    signal_chat_intercom_message = pyqtSignal(str, str, str)  # (role, text, message_id)
 
     def __init__(
         self,
@@ -91,6 +92,7 @@ class UIController(QObject):
         self._remote_gw = None
         self._local_files = None
         self._active_task_prompt: Optional[str] = None
+        self._intercom_session = None
 
         self._connect_signals()
         self._register_kill_switch_callbacks()
@@ -127,6 +129,8 @@ class UIController(QObject):
         self.pill.signal_new_chat.connect(self.start_new_conversation)
         self.pill.signal_quit_app.connect(self.quit_application)
         self.pill.signal_submit_task.connect(self.start_task_in_background)
+        self.pill.signal_submit_intercom.connect(self.submit_intercom_message)
+        self.pill.signal_promote_intercom.connect(self.promote_intercom_message)
         self.pill.signal_toggle_mic.connect(self._toggle_voice_mic)
         self.pill.signal_toggle_auto_speak.connect(self._on_toggle_auto_speak)
         self.pill.signal_playback_toggle.connect(self._on_playback_toggle)
@@ -142,6 +146,7 @@ class UIController(QObject):
         # Chat integration signals
         self.signal_chat_user_message.connect(self.pill.add_user_message)
         self.signal_chat_assistant_message.connect(self.pill.add_assistant_message)
+        self.signal_chat_intercom_message.connect(self._on_chat_intercom_message)
         self.signal_chat_thought.connect(self.pill.add_thought_message)
         self.signal_chat_tool_start.connect(self.pill.add_tool_start_message)
         self.signal_chat_tool_end.connect(self.pill.add_tool_end_message)
@@ -391,7 +396,7 @@ class UIController(QObject):
         if success:
             conv = store.get_conversation(conv_id)
             title = conv.get("title", "New Chat") if conv else "New Chat"
-            messages = store.get_messages(conv_id)
+            messages = store.get_messages(conv_id, thread="all")
             try:
                 files = self._shared_files().list_records(conv_id)
             except Exception:
@@ -679,6 +684,18 @@ class UIController(QObject):
         """Attach agent loop and hook UI visual feedback to perception and actions."""
         self._agent_loop = agent_loop
 
+        # Initialize Intercom Session
+        try:
+            from eidos.voice.intercom import IntercomSession
+            self._intercom_session = IntercomSession(
+                model_client=agent_loop.model,
+                conversation_store=agent_loop.conversation_store,
+                telemetry=getattr(agent_loop, "telemetry", None),
+                steering_callback=agent_loop.steer_task,
+            )
+        except Exception as exc:
+            logger.warning("Could not initialize IntercomSession: %s", exc)
+
         # Wire file sharing registry between agent loop and desktop UI
         registry = self._shared_files()
         if getattr(agent_loop, "file_share", None) is None:
@@ -740,7 +757,7 @@ class UIController(QObject):
             msgs = []
             if getattr(agent_loop, "conversation_store", None) and cid:
                 try:
-                    msgs = agent_loop.conversation_store.get_messages(cid)
+                    msgs = agent_loop.conversation_store.get_messages(cid, thread="all")
                 except Exception:
                     pass
             self.signal_sync_conversation.emit(cid or "", title or "New Chat", msgs)
@@ -804,7 +821,7 @@ class UIController(QObject):
         if getattr(agent_loop, "conversation_store", None) and getattr(agent_loop, "active_conversation_id", None):
             conv = agent_loop.conversation_store.get_conversation(agent_loop.active_conversation_id)
             title = conv.get("title", "New Chat") if conv else "New Chat"
-            msgs = agent_loop.conversation_store.get_messages(agent_loop.active_conversation_id)
+            msgs = agent_loop.conversation_store.get_messages(agent_loop.active_conversation_id, thread="all")
             try:
                 files = self._shared_files().list_records(agent_loop.active_conversation_id)
             except Exception:
@@ -813,17 +830,35 @@ class UIController(QObject):
 
     @pyqtSlot(str)
     def _on_voice_transcribed(self, text: str):
-        """Place heard speech in the prompt bar and, by default, send it as the next turn."""
+        """Route transcribed speech to Intercom or Worker task based on mode and activity."""
         cleaned = (text or "").strip()
-        self.pill.set_prompt_text(cleaned)
         if not cleaned:
             return
+
         voice_cfg = self.config.get("voice", {})
         if not voice_cfg.get("enabled", True):
+            self.pill.set_prompt_text(cleaned)
             return
         if not voice_cfg.get("auto_submit_transcription", True):
+            self.pill.set_prompt_text(cleaned)
             return
-        logger.info("Auto-submitting transcribed speech as chat turn.")
+
+        # 1. If Intercom mode is active on the pill OR if worker is currently running a task:
+        if getattr(self.pill, "_intercom_mode", False) or self.is_task_running():
+            logger.info("Auto-submitting transcribed speech to Intercom: '%s'", cleaned)
+            self.pill.clear_prompt()
+            self.submit_intercom_message(cleaned)
+            return
+
+        # 2. Check for explicit slash commands
+        if cleaned.startswith("/intercom ") or cleaned.startswith("/chat ") or cleaned.startswith("/steer "):
+            self.pill.clear_prompt()
+            self.submit_intercom_message(cleaned)
+            return
+
+        # 3. Otherwise submit as normal worker task turn
+        logger.info("Auto-submitting transcribed speech as worker task turn: '%s'", cleaned)
+        self.pill.set_prompt_text(cleaned)
         self.start_task_in_background(cleaned, self.pill.attachment_payload())
 
     @pyqtSlot(bool)
@@ -937,13 +972,22 @@ class UIController(QObject):
 
         voice = self._agent_loop.voice
         if voice.is_recording():
-            self.pill.signal_set_status.emit("thinking", "Transcribing speech...")
+            pending_fn = getattr(voice, "pending_stt_count", None)
+            already_busy = bool(callable(pending_fn) and pending_fn() > 0)
+            self.pill.signal_set_status.emit(
+                "thinking",
+                "STT queued — waiting for active transcription..."
+                if already_busy
+                else "Transcribing speech...",
+            )
 
             def _stop():
                 text = voice.stop_listening()
+                still_busy = voice.is_recording() or (callable(pending_fn) and pending_fn() > 0)
                 if text:
-                    self.pill.signal_set_status.emit("idle", f"Heard: '{text}'")
-                else:
+                    if not still_busy:
+                        self.pill.signal_set_status.emit("idle", f"Heard: '{text}'")
+                elif not still_busy:
                     self.pill.signal_set_status.emit("idle", "No speech detected.")
 
             threading.Thread(target=_stop, daemon=True).start()
@@ -1020,7 +1064,16 @@ class UIController(QObject):
             self.signal_chat_error.emit("Error: AgentLoop is not registered with UIController.")
             return
 
+        user_text = (task_prompt or "").strip()
+
         if self.is_task_running():
+            # If user submitted a text prompt while task is running and no attachments are staged,
+            # seamlessly route to Intercom instead of blocking!
+            if user_text and not pending:
+                logger.info("Worker is busy; routing prompt to Intercom.")
+                self.submit_intercom_message(user_text)
+                return
+
             logger.info("Prompt waiting: this chat or the local model is already working.")
             active = self._active_task_prompt or "the current prompt"
             stopping = bool(
@@ -1076,17 +1129,6 @@ class UIController(QObject):
             base_prompt = user_text
         if not base_prompt:
             return
-
-        if (
-            not self._parallel_actions()
-            and self._agent_loop is not None
-            and hasattr(self._agent_loop, "voice")
-            and self._agent_loop.voice
-        ):
-            try:
-                self._agent_loop.voice.stop_speaking()
-            except Exception:
-                pass
 
         image_records = [rec for rec in records if is_image_record(rec)]
         status_line = user_text or "Attached files"
@@ -1198,24 +1240,18 @@ class UIController(QObject):
 
         voice = self._agent_loop.voice
 
-        tts_avail = getattr(getattr(voice, "tts", None), "is_available", True)
-        if tts_avail is False:
-            self.pill.set_status("error", "Kokoro TTS is not available.")
+        tts_provider = getattr(voice, "tts_provider", None) or getattr(voice, "tts", None)
+        if not tts_provider or getattr(tts_provider, "is_available", True) is False:
+            self.pill.set_status("error", "TTS provider is not available.")
             return
-
-        # Stop any active or residual speech first so replay starts clean immediately
-        try:
-            voice.stop_speaking()
-        except Exception:
-            pass
 
         self.pill.set_status("executing", "Speaking response...")
         try:
             success = False
             if hasattr(voice, "speak_response"):
-                success = voice.speak_response(clean_text)
+                success = voice.speak_response(clean_text, interrupt=False)
             else:
-                success = voice.speak(clean_text, blocking=False)
+                success = voice.speak(clean_text, blocking=False, interrupt=False)
             if not success:
                 logger.warning("Voice replay produced no speech clips.")
                 self.pill.set_status("idle", "No speech to replay")
@@ -1237,3 +1273,105 @@ class UIController(QObject):
                     store.delete_messages_after(active_id, message_id, inclusive=False)
             except Exception as e:
                 logger.warning("Failed to update edited message in store: %s", e)
+
+    @pyqtSlot(str, str, str)
+    def _on_chat_intercom_message(self, role: str, text: str, message_id: str):
+        """Append an intercom message onto the main UI thread."""
+        self.pill.add_intercom_message(role, text, message_id=message_id or None)
+
+    def submit_intercom_message(self, prompt: str):
+        """Send an out-of-band message to Intercom on a background worker thread."""
+        cleaned = (prompt or "").strip()
+        if not cleaned:
+            return
+
+        if not self._intercom_session and self._agent_loop:
+            from eidos.voice.intercom import IntercomSession
+            self._intercom_session = IntercomSession(
+                model_client=self._agent_loop.model,
+                conversation_store=self._agent_loop.conversation_store,
+                telemetry=getattr(self._agent_loop, "telemetry", None),
+                steering_callback=self._agent_loop.steer_task,
+            )
+
+        if not self._intercom_session:
+            self.signal_chat_error.emit("Intercom is not available.")
+            return
+
+        cid = self._conversation_id()
+        # Immediately show user message in Intercom drawer
+        self.pill.add_intercom_message("user", cleaned)
+        if self._remote_gw and hasattr(self._remote_gw, "broadcast_event"):
+            try:
+                import time as _time
+                import uuid as _uuid
+                self._remote_gw.broadcast_event(
+                    "intercom_message",
+                    {
+                        "conversation_id": cid,
+                        "message": {
+                            "id": f"desktop-ic-user-{_uuid.uuid4().hex[:8]}",
+                            "role": "user",
+                            "content": cleaned,
+                            "thread": "intercom",
+                            "conversation_id": cid,
+                            "timestamp": int(_time.time() * 1000),
+                        },
+                    },
+                )
+            except Exception:
+                pass
+
+        def worker():
+            try:
+                reply = self._intercom_session.send_message(cleaned, conversation_id=cid)
+                if reply:
+                    self.signal_chat_intercom_message.emit("assistant", reply, "")
+                    if self._remote_gw and hasattr(self._remote_gw, "broadcast_event"):
+                        try:
+                            import time as _time
+                            import uuid as _uuid
+                            self._remote_gw.broadcast_event(
+                                "intercom_message",
+                                {
+                                    "conversation_id": cid,
+                                    "message": {
+                                        "id": f"desktop-ic-asst-{_uuid.uuid4().hex[:8]}",
+                                        "role": "assistant",
+                                        "content": reply,
+                                        "thread": "intercom",
+                                        "conversation_id": cid,
+                                        "timestamp": int(_time.time() * 1000),
+                                    },
+                                },
+                            )
+                        except Exception:
+                            pass
+                    # Speak aloud via SpeechStreamer (queues behind active TTS/STT automatically)
+                    if (
+                        self._agent_loop
+                        and hasattr(self._agent_loop, "voice")
+                        and self._agent_loop.voice
+                        and self.pill._auto_speak
+                    ):
+                        try:
+                            self._agent_loop.voice.speak_response(reply)
+                        except Exception:
+                            pass
+            except Exception as exc:
+                logger.error("Intercom dialogue error: %s", exc)
+                self.signal_chat_error.emit(f"Intercom error: {exc}")
+
+        threading.Thread(target=worker, name="eidos-intercom-turn", daemon=True).start()
+
+    def promote_intercom_message(self, message_id: str):
+        """Promote an Intercom discussion item into the main task workflow."""
+        if not self._agent_loop or not self._agent_loop.conversation_store:
+            return
+        cid = self._conversation_id()
+        success = self._agent_loop.conversation_store.promote_intercom_message(message_id, cid)
+        if success:
+            logger.info("Promoted intercom message %s to main thread", message_id)
+            msgs = self._agent_loop.conversation_store.get_messages(cid, thread="all")
+            title = getattr(self.pill, "current_conversation_title", "") or "Chat"
+            self.signal_sync_conversation.emit(cid, title, msgs)

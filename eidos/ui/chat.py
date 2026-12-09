@@ -963,6 +963,7 @@ class MessageBubble(QFrame):
     signal_delete_requested = pyqtSignal(object)  # bubble instance
     signal_copy_to_input = pyqtSignal(str)        # text to copy to prompt bar
     signal_link_clicked = pyqtSignal(str)         # URL or file path clicked in chat
+    signal_promote_requested = pyqtSignal(str)    # message_id to promote to main thread
 
     def __init__(
         self,
@@ -970,6 +971,7 @@ class MessageBubble(QFrame):
         content: str,
         title: Optional[str] = None,
         message_id: Optional[str] = None,
+        thread: str = "main",
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
@@ -979,6 +981,8 @@ class MessageBubble(QFrame):
         self.raw_content = content
         self.title = title
         self.message_id = message_id or ""
+        self.thread = (thread or "main").strip().lower()
+        self.is_intercom = self.thread == "intercom" or self.role in ("intercom", "intercom_user", "intercom_assistant")
         self.is_editing = False
 
         self.btn_copy: Optional[QPushButton] = None
@@ -986,6 +990,7 @@ class MessageBubble(QFrame):
         self.btn_retry: Optional[QPushButton] = None
         self.btn_speak: Optional[QPushButton] = None
         self.btn_delete: Optional[QPushButton] = None
+        self.btn_promote: Optional[QPushButton] = None
 
         self._init_ui()
 
@@ -1013,7 +1018,32 @@ class MessageBubble(QFrame):
         header_layout.setContentsMargins(0, 0, 0, 0)
         header_layout.setSpacing(6)
 
-        if self.role == "user":
+        if self.is_intercom:
+            is_user = self.role in ("user", "intercom_user")
+            self.setStyleSheet(
+                "QFrame { background-color: #232236; border: 1px solid #bd93f9; "
+                f"border-radius: 8px; margin-left: {'24px' if is_user else '2px'}; margin-right: {'2px' if is_user else '24px'}; }}\n{GLOBAL_TOOLTIP_STYLE}"
+            )
+            sender_name = "👤 <b>You (Intercom)</b>" if is_user else "📻 <b>Logos (Intercom)</b>"
+            lbl_title = QLabel(f"{sender_name} <span style='color: #bd93f9; font-size: 10px;'>[Sidecar]</span> <span style='color: #6272a4; font-size: 11px;'>• {now_str}</span>")
+            lbl_title.setStyleSheet("color: #bd93f9; font-size: 12px;")
+            header_layout.addWidget(lbl_title)
+            header_layout.addStretch(1)
+
+            self.btn_promote = self._create_action_btn("📌 Promote", "Promote this message into the main task workflow", self.request_promote)
+            header_layout.addWidget(self.btn_promote)
+
+            self.btn_copy = self._create_action_btn("📋 Copy", "Copy message as shown", lambda: self._copy_to_clipboard(self.btn_copy))
+            header_layout.addWidget(self.btn_copy)
+
+            if not is_user:
+                self.btn_speak = self._create_action_btn("🔊 Replay", "Replay response via voice (TTS)", self.request_replay_tts)
+                header_layout.addWidget(self.btn_speak)
+
+            self.btn_delete = self._create_action_btn("🗑️", "Delete message", self.request_delete)
+            header_layout.addWidget(self.btn_delete)
+
+        elif self.role == "user":
             self.setStyleSheet(
                 "QFrame { background-color: #2b2e3f; border: 1px solid #44475a; "
                 f"border-radius: 8px; margin-left: 24px; margin-right: 2px; }}\n{GLOBAL_TOOLTIP_STYLE}"
@@ -1374,6 +1404,14 @@ class MessageBubble(QFrame):
         self.content_container.setVisible(True)
         self.signal_edit_submitted.emit(self.message_id, new_text)
 
+    def request_promote(self):
+        """Request promotion of this Intercom message to the main task workflow."""
+        if self.message_id:
+            self.signal_promote_requested.emit(self.message_id)
+            if self.btn_promote:
+                self.btn_promote.setText("✅ Promoted")
+                self.btn_promote.setEnabled(False)
+
     def request_retry(self):
         """Request retry/regeneration of this message or prompt."""
         self.signal_retry_requested.emit(self.raw_content)
@@ -1558,6 +1596,7 @@ class ChatHistoryWidget(QScrollArea):
     signal_copy_to_input = pyqtSignal(str)      # text to put in prompt bar
     signal_delete_message = pyqtSignal(str)     # message_id
     signal_link_clicked = pyqtSignal(str)       # link or file path clicked in chat
+    signal_promote_intercom = pyqtSignal(str)   # message_id to promote to main thread
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -1723,7 +1762,48 @@ class ChatHistoryWidget(QScrollArea):
         bubble.signal_copy_to_input.connect(self.signal_copy_to_input.emit)
         bubble.signal_delete_requested.connect(self._handle_bubble_delete)
         bubble.signal_link_clicked.connect(self.signal_link_clicked.emit)
+        bubble.signal_promote_requested.connect(self.signal_promote_intercom.emit)
         self.bubbles.append(bubble)
+        return bubble
+
+    def add_intercom_message(
+        self,
+        role: str,
+        content: str,
+        message_id: Optional[str] = None,
+    ) -> MessageBubble:
+        """Add an Intercom sidecar message bubble to the chat."""
+        if self.welcome_widget and self.welcome_widget.isVisible():
+            self.welcome_widget.hide()
+
+        self.layout_messages.removeItem(self.spacer)
+        self._action_group = None
+
+        bubble = MessageBubble(
+            role=role,
+            content=content,
+            message_id=message_id,
+            thread="intercom",
+            parent=self.container,
+        )
+        bubble.signal_retry_requested.connect(self._handle_bubble_retry)
+        bubble.signal_edit_submitted.connect(self._handle_bubble_edit)
+        bubble.signal_replay_tts_requested.connect(self.signal_replay_tts.emit)
+        bubble.signal_copy_to_input.connect(self.signal_copy_to_input.emit)
+        bubble.signal_delete_requested.connect(self._handle_bubble_delete)
+        bubble.signal_link_clicked.connect(self.signal_link_clicked.emit)
+        bubble.signal_promote_requested.connect(self.signal_promote_intercom.emit)
+        self.bubbles.append(bubble)
+
+        self.layout_messages.addWidget(bubble)
+        self._fit_container_width()
+        self._message_count = len(self.bubbles)
+        self.layout_messages.addItem(self.spacer)
+
+        if role in ("user", "intercom_user"):
+            self._follow_tail = True
+        if self._follow_tail:
+            QTimer.singleShot(50, self._scroll_if_following)
         return bubble
 
     def _ensure_action_group(self) -> ActionGroupWidget:
@@ -1865,3 +1945,225 @@ class ChatHistoryWidget(QScrollArea):
     @property
     def message_count(self) -> int:
         return self._message_count
+
+
+class _DrawerResizeHandle(QFrame):
+    """Bottom drag bar for resizing the collapsible Intercom drawer vertically."""
+
+    drag_started = pyqtSignal()
+    drag_moved = pyqtSignal(int)
+    reset_requested = pyqtSignal()
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._dragging = False
+        self._start_y = 0
+        self.setFixedHeight(10)
+        self.setCursor(Qt.CursorShape.SizeVerCursor)
+        self.setToolTip("Drag to resize Intercom window (double-click to reset)")
+        self.setStyleSheet(
+            "QFrame { background-color: #21222c; border-top: 1px solid #44475a; border-radius: 3px; } "
+            "QFrame:hover { background-color: #2f3142; border-top: 1px solid #bd93f9; }"
+        )
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 2, 0, 2)
+        grip = QFrame(self)
+        grip.setFixedSize(40, 3)
+        grip.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        grip.setStyleSheet("background-color: #6272a4; border-radius: 1px;")
+        row.addStretch()
+        row.addWidget(grip)
+        row.addStretch()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._start_y = int(event.globalPosition().y())
+            self.drag_started.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            dy = int(event.globalPosition().y()) - self._start_y
+            self.drag_moved.emit(dy)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.reset_requested.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+class IntercomDrawerWidget(QFrame):
+    """Collapsible, vertically resizable dropdown viewer for Intercom conversations."""
+
+    signal_promote_intercom = pyqtSignal(str)
+    signal_replay_tts = pyqtSignal(str)
+    signal_copy_to_input = pyqtSignal(str)
+    signal_link_clicked = pyqtSignal(str)
+    height_changed = pyqtSignal()
+
+    DEFAULT_HEIGHT = 150
+    MIN_HEIGHT = 70
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._expanded = False
+        self._seen_ids: set[str] = set()
+        self._latest_preview = ""
+        self._drawer_height = self.DEFAULT_HEIGHT
+        self._drag_start_height = self.DEFAULT_HEIGHT
+        self._init_ui()
+
+    def _init_ui(self):
+        self.setStyleSheet(
+            "QFrame { background-color: #191a24; border: 1px solid #44475a; border-radius: 6px; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 3, 4, 3)
+        layout.setSpacing(3)
+
+        self.btn_toggle = QPushButton("▸  📻 Intercom (0)")
+        self.btn_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle.setToolTip("Show or hide the Intercom conversation drawer")
+        self.btn_toggle.setStyleSheet(
+            "QPushButton { background-color: #21222c; color: #bd93f9; border: none; "
+            "border-radius: 4px; padding: 4px 8px; font-size: 11px; font-weight: bold; text-align: left; } "
+            "QPushButton:hover { background-color: #282a36; color: #ff79c6; }"
+        )
+        self.btn_toggle.clicked.connect(self.toggle)
+        layout.addWidget(self.btn_toggle)
+
+        self.chat_history = ChatHistoryWidget(self)
+        if self.chat_history.welcome_widget:
+            self.chat_history.welcome_widget.hide()
+        self.chat_history.setFixedHeight(self._drawer_height)
+        self.chat_history.setVisible(False)
+        self.chat_history.signal_promote_intercom.connect(self.signal_promote_intercom.emit)
+        self.chat_history.signal_replay_tts.connect(self.signal_replay_tts.emit)
+        self.chat_history.signal_copy_to_input.connect(self.signal_copy_to_input.emit)
+        self.chat_history.signal_link_clicked.connect(self.signal_link_clicked.emit)
+        layout.addWidget(self.chat_history)
+
+        self.resize_handle = _DrawerResizeHandle(self)
+        self.resize_handle.setVisible(False)
+        self.resize_handle.drag_started.connect(self._on_resize_started)
+        self.resize_handle.drag_moved.connect(self._on_resize_moved)
+        self.resize_handle.reset_requested.connect(self._reset_drawer_height)
+        layout.addWidget(self.resize_handle)
+
+        self._refresh_header()
+
+    def _max_drawer_height(self) -> int:
+        parent = self.parentWidget()
+        if parent is not None and parent.isVisible() and parent.height() > 140:
+            # Reserve space inside chat_container for header bar, drawer chrome, and worker chat
+            return max(self.MIN_HEIGHT, parent.height() - 165)
+        win = self.window()
+        if win is not None and win.isVisible() and win.height() > 360:
+            return max(self.MIN_HEIGHT, win.height() - 320)
+        return self.DEFAULT_HEIGHT
+
+    def _on_resize_started(self) -> None:
+        self._drag_start_height = self._drawer_height
+
+    def _on_resize_moved(self, dy: int) -> None:
+        new_h = max(self.MIN_HEIGHT, min(self._max_drawer_height(), self._drag_start_height + dy))
+        if new_h != self._drawer_height:
+            self._drawer_height = new_h
+            self.chat_history.setFixedHeight(new_h)
+            self.chat_history._fit_container_width()
+            self.height_changed.emit()
+
+    def _reset_drawer_height(self) -> None:
+        self._drawer_height = min(self.DEFAULT_HEIGHT, self._max_drawer_height())
+        self.chat_history.setFixedHeight(self._drawer_height)
+        self.chat_history._fit_container_width()
+        self.height_changed.emit()
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._expanded = bool(expanded)
+        self.chat_history.setVisible(self._expanded)
+        self.resize_handle.setVisible(self._expanded)
+        if self._expanded:
+            self._drawer_height = max(self.MIN_HEIGHT, min(self._max_drawer_height(), self._drawer_height))
+            self.chat_history.setFixedHeight(self._drawer_height)
+        self._refresh_header()
+        self.height_changed.emit()
+        if self._expanded:
+            self.chat_history._fit_container_width()
+            QTimer.singleShot(30, self.chat_history.scroll_to_bottom)
+
+    def toggle(self) -> None:
+        self.set_expanded(not self._expanded)
+
+    def _refresh_header(self) -> None:
+        arrow = "▾" if self._expanded else "▸"
+        count = self.chat_history.message_count
+        if not self._expanded and self._latest_preview:
+            preview = self._latest_preview
+            if len(preview) > 44:
+                preview = preview[:41] + "..."
+            self.btn_toggle.setText(f"{arrow}  📻 Intercom ({count})  ·  {preview}")
+        else:
+            self.btn_toggle.setText(f"{arrow}  📻 Intercom ({count})")
+
+    def add_intercom_message(
+        self,
+        role: str,
+        content: str,
+        message_id: Optional[str] = None,
+        auto_expand: bool = True,
+    ) -> Optional[MessageBubble]:
+        if message_id and message_id in self._seen_ids:
+            return None
+        if message_id:
+            self._seen_ids.add(message_id)
+        bubble = self.chat_history.add_intercom_message(role, content, message_id=message_id)
+        self._latest_preview = " ".join((content or "").split())
+        if auto_expand:
+            self.set_expanded(True)
+        else:
+            self._refresh_header()
+        return bubble
+
+    def clear_messages(self) -> None:
+        self._seen_ids.clear()
+        self._latest_preview = ""
+        self.chat_history.clear_messages()
+        if self.chat_history.welcome_widget:
+            self.chat_history.welcome_widget.hide()
+        self.set_expanded(False)
+
+    def load_messages(self, messages: List[Dict[str, Any]]) -> None:
+        self.clear_messages()
+        for msg in messages:
+            role = (msg.get("role") or "assistant").lower()
+            if role == "system":
+                continue
+            content = msg.get("content") or ""
+            msg_id = msg.get("id") or None
+            if msg_id:
+                self._seen_ids.add(msg_id)
+            self.chat_history.add_intercom_message(role, content, message_id=msg_id)
+            self._latest_preview = " ".join(content.split())
+        self._refresh_header()
+        if self._expanded:
+            self.chat_history._fit_container_width()
+            QTimer.singleShot(30, self.chat_history.scroll_to_bottom)

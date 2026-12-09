@@ -1,5 +1,5 @@
-// EidosBot Mobile PWA Service Worker (v11 - remote model settings)
-const CACHE_NAME = 'eidos-pwa-v11';
+// EidosBot Mobile PWA Service Worker (v17 - TTS queue & playback guard)
+const CACHE_NAME = 'eidos-pwa-v17';
 const PRECACHE_ASSETS = [
   '/manifest.json',
   '/icons/icon-192.png',

@@ -726,6 +726,7 @@ class RemoteGatewayServer:
             "role": str(raw.get("role") or "assistant").lower(),
             "content": str(raw.get("content", "")),
             "timestamp": int(raw.get("createdAt") or raw.get("timestamp") or time.time() * 1000),
+            "thread": str(raw.get("thread") or "main").lower(),
         }
         headline = meta.get("headline")
         if isinstance(headline, str) and headline.strip():
@@ -762,7 +763,7 @@ class RemoteGatewayServer:
                 conv = store.get_conversation(conv_id)
                 if isinstance(conv, dict) and "title" in conv:
                     title = str(conv.get("title", "New Chat"))
-                raw_msgs = store.get_messages(conv_id)
+                raw_msgs = store.get_messages(conv_id, thread="all")
                 if isinstance(raw_msgs, list):
                     for rm in raw_msgs:
                         if isinstance(rm, dict):
@@ -998,6 +999,175 @@ class RemoteGatewayServer:
         except Exception as e:
             return web.json_response({"ok": False, "error": str(e)}, status=500)
 
+    async def _handle_intercom_prompt(self, request: web.Request) -> web.Response:
+        """Accept a remote prompt for the Intercom sidecar."""
+        if not self._verify_auth(request):
+            return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+
+        try:
+            data = await request.json()
+            text = str(data.get("text") or data.get("prompt") or "").strip()
+            conv = str(data.get("conversation_id") or "").strip()
+            if not text:
+                return web.json_response({"ok": False, "error": "Empty prompt"}, status=400)
+
+            self._dispatch_intercom_turn(text, conv or None)
+            return web.json_response({"ok": True, "message": "Intercom prompt received"})
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+    async def _handle_intercom_steer(self, request: web.Request) -> web.Response:
+        """Inject a live steering directive into the running worker."""
+        if not self._verify_auth(request):
+            return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+
+        try:
+            data = await request.json()
+            directive = str(data.get("directive") or "").strip()
+            if not directive:
+                return web.json_response({"ok": False, "error": "Empty directive"}, status=400)
+
+            ok = False
+            if self.agent_loop and hasattr(self.agent_loop, "steer_task"):
+                ok = self.agent_loop.steer_task(directive)
+            return web.json_response({"ok": ok, "directive": directive})
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+    async def _handle_intercom_promote(self, request: web.Request) -> web.Response:
+        """Promote an Intercom message into the main conversation workflow."""
+        if not self._verify_auth(request):
+            return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+
+        try:
+            data = await request.json()
+            message_id = str(data.get("message_id") or "").strip()
+            conv = str(data.get("conversation_id") or "").strip() or str(getattr(self.agent_loop, "active_conversation_id", "") or "")
+            if not message_id or not conv:
+                return web.json_response({"ok": False, "error": "Missing message_id or conversation_id"}, status=400)
+
+            ok = False
+            store = getattr(self.agent_loop, "conversation_store", None)
+            if store and hasattr(store, "promote_intercom_message"):
+                ok = store.promote_intercom_message(message_id, conv)
+                if ok:
+                    self._on_conversation_changed(conv)
+            return web.json_response({"ok": ok, "message_id": message_id})
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+    async def _handle_intercom_telemetry(self, request: web.Request) -> web.Response:
+        """Return the current Worker telemetry snapshot."""
+        if not self._verify_auth(request):
+            return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+
+        telemetry_obs = getattr(self.agent_loop, "telemetry", None)
+        data = telemetry_obs.to_dict() if telemetry_obs else {"is_active": False, "status_label": "Idle"}
+        return web.json_response({"ok": True, "telemetry": data})
+
+    async def _handle_intercom_history(self, request: web.Request) -> web.Response:
+        """Retrieve recent Intercom messages for a conversation."""
+        if not self._verify_auth(request):
+            return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+
+        conv = request.query.get("conversation_id", "").strip() or str(getattr(self.agent_loop, "active_conversation_id", "") or "")
+        store = getattr(self.agent_loop, "conversation_store", None)
+        messages = []
+        if store and conv and hasattr(store, "get_intercom_messages"):
+            try:
+                messages = store.get_intercom_messages(conv, limit=50)
+            except Exception:
+                pass
+        return web.json_response({"ok": True, "conversation_id": conv, "messages": messages})
+
+    def _dispatch_intercom_turn(self, text: str, conv_id: Optional[str] = None):
+        """Handle concurrent Intercom dialogue pass on a background thread."""
+        if not self.agent_loop:
+            return
+        store = getattr(self.agent_loop, "conversation_store", None)
+        cid = conv_id or str(getattr(self.agent_loop, "active_conversation_id", "") or "")
+        if not cid and store and hasattr(store, "get_or_create_active_conversation_id"):
+            cid = store.get_or_create_active_conversation_id()
+
+        logger.info("Gateway Intercom processing turn: '%s' (conv=%s)", text, cid)
+
+        msg_id = ""
+        if store and cid and hasattr(store, "add_intercom_message"):
+            try:
+                msg_id = store.add_intercom_message(cid, "USER", text)
+            except Exception as e:
+                logger.warning("Could not persist user intercom message in store: %s", e)
+
+        user_msg_id = msg_id or str(uuid.uuid4())
+        # Broadcast user intercom message immediately
+        self.broadcast_event(
+            "intercom_message",
+            {
+                "conversation_id": cid,
+                "message": {
+                    "id": user_msg_id,
+                    "role": "user",
+                    "content": text,
+                    "thread": "intercom",
+                    "conversation_id": cid,
+                    "timestamp": int(time.time() * 1000),
+                }
+            },
+        )
+        ui = self._desktop_ui
+        if ui is not None and hasattr(ui, "signal_chat_intercom_message"):
+            active_cid = str(getattr(self.agent_loop, "active_conversation_id", "") or "")
+            if not cid or not active_cid or cid == active_cid:
+                try:
+                    ui.signal_chat_intercom_message.emit("user", text, user_msg_id)
+                except Exception:
+                    pass
+
+        def worker():
+            try:
+                if not hasattr(self, "_intercom_session") or self._intercom_session is None:
+                    from eidos.voice.intercom import IntercomSession
+                    self._intercom_session = IntercomSession(
+                        model_client=self.agent_loop.model,
+                        conversation_store=store,
+                        telemetry=getattr(self.agent_loop, "telemetry", None),
+                        steering_callback=getattr(self.agent_loop, "steer_task", None),
+                    )
+                logger.info("Intercom generating reply for: '%s'...", text[:50])
+                reply = self._intercom_session.send_message(
+                    text,
+                    conversation_id=cid,
+                    persist_user=not bool(msg_id),
+                )
+                logger.info("Intercom reply generated (%d chars)", len(reply) if reply else 0)
+                if reply:
+                    asst_msg_id = str(uuid.uuid4())
+                    self.broadcast_event(
+                        "intercom_message",
+                        {
+                            "conversation_id": cid,
+                            "message": {
+                                "id": asst_msg_id,
+                                "role": "assistant",
+                                "content": reply,
+                                "thread": "intercom",
+                                "conversation_id": cid,
+                                "timestamp": int(time.time() * 1000),
+                            }
+                        },
+                    )
+                    if ui is not None and hasattr(ui, "signal_chat_intercom_message"):
+                        active_cid = str(getattr(self.agent_loop, "active_conversation_id", "") or "")
+                        if not cid or not active_cid or cid == active_cid:
+                            try:
+                                ui.signal_chat_intercom_message.emit("assistant", reply, asst_msg_id)
+                            except Exception:
+                                pass
+            except Exception as exc:
+                logger.error("Gateway Intercom turn error: %s", exc, exc_info=True)
+
+        threading.Thread(target=worker, name="gw-intercom-turn", daemon=True).start()
+
     async def _handle_edit_retry(self, request: web.Request) -> web.Response:
         """Rewind to a user turn and run the edited or original prompt again."""
         if not self._verify_auth(request):
@@ -1162,9 +1332,9 @@ class RemoteGatewayServer:
             return web.json_response({"ok": False, "error": "Missing or empty 'text' parameter"}, status=400)
 
         voice_mgr = getattr(self.agent_loop, "voice", None)
-        tts = getattr(voice_mgr, "tts", None) if voice_mgr else None
-        if not tts or not getattr(tts, "is_available", False):
-            return web.json_response({"ok": False, "error": "Kokoro TTS is not available on host"}, status=503)
+        tts = self._get_tts_provider()
+        if not tts:
+            return web.json_response({"ok": False, "error": "TTS provider is not available on host"}, status=503)
 
         loop = asyncio.get_running_loop()
         wav_path = None
@@ -1215,17 +1385,39 @@ class RemoteGatewayServer:
         pieces = split_for_tts_playback(cleaned)
         return web.json_response({"ok": True, "chunks": pieces, "total": len(pieces)})
 
-    def _kokoro_tts(self):
+    def _get_tts_provider(self):
         voice_mgr = getattr(self.agent_loop, "voice", None)
-        tts = getattr(voice_mgr, "tts", None) if voice_mgr else None
+        if not voice_mgr:
+            return None
+        tts = getattr(voice_mgr, "tts_provider", None) or getattr(voice_mgr, "tts", None)
         if not tts or not getattr(tts, "is_available", False):
             return None
         return tts
 
+    def _get_stt_provider(self):
+        voice_mgr = getattr(self.agent_loop, "voice", None)
+        if not voice_mgr:
+            return None
+        stt = getattr(voice_mgr, "stt_provider", None) or getattr(voice_mgr, "stt", None)
+        if not stt or not getattr(stt, "is_available", False):
+            return None
+        return stt
+
+    @staticmethod
+    def _stt_uses_local_gpu(stt: Any) -> bool:
+        if hasattr(stt, "base_url"):
+            return False
+        inner = getattr(stt, "stt", None) or stt
+        device = str(getattr(inner, "device", "cpu") or "cpu").strip().lower()
+        return device == "cuda"
+
+    def _kokoro_tts(self):
+        return self._get_tts_provider()
+
     def _stream_live_speech(self, text: str, voice: Optional[str], speed: Optional[float]):
-        tts = self._kokoro_tts()
+        tts = self._get_tts_provider()
         if not tts:
-            raise RuntimeError("Kokoro TTS is not available on host")
+            raise RuntimeError("TTS provider is not available on host")
         return tts.synthesize_stream(text, voice=voice, speed=speed)
 
     async def _handle_tts_live_post(self, request: web.Request) -> web.Response:
@@ -1252,9 +1444,9 @@ class RemoteGatewayServer:
             except (TypeError, ValueError):
                 return web.json_response({"ok": False, "error": "Invalid speed"}, status=400)
         session = self.live_tts.get_or_create(session_id)
-        if self._kokoro_tts() is None:
-            session.fail("Kokoro TTS is not available on host")
-            return web.json_response({"ok": False, "error": "Kokoro TTS is not available on host"}, status=503)
+        if self._get_tts_provider() is None:
+            session.fail("TTS provider is not available on host")
+            return web.json_response({"ok": False, "error": "TTS provider is not available on host"}, status=503)
         title = " ".join(text.split())
         if len(title) > 80:
             title = title[:77] + "…"
@@ -1269,10 +1461,10 @@ class RemoteGatewayServer:
         session_id = request.match_info.get("session_id", "")
         if not valid_session_id(session_id):
             return web.json_response({"ok": False, "error": "Invalid session"}, status=400)
-        if self._kokoro_tts() is None:
+        if self._get_tts_provider() is None:
             session = self.live_tts.get_or_create(session_id)
-            session.fail("Kokoro TTS is not available on host")
-            return web.json_response({"ok": False, "error": "Kokoro TTS is not available on host"}, status=503)
+            session.fail("TTS provider is not available on host")
+            return web.json_response({"ok": False, "error": "TTS provider is not available on host"}, status=503)
         session = self.live_tts.get_or_create(session_id)
         self.live_tts.ensure_started(session, self._stream_live_speech)
         response = web.StreamResponse(
@@ -1375,31 +1567,36 @@ class RemoteGatewayServer:
         return web.json_response({"ok": True})
 
     async def _handle_voices(self, request: web.Request) -> web.Response:
-        """Return available Kokoro TTS voices."""
+        """Return available TTS voices from the active provider."""
         if not self._verify_auth(request):
             return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
 
-        voice_mgr = getattr(self.agent_loop, "voice", None)
-        current_default = getattr(getattr(voice_mgr, "tts", None), "default_voice", DEFAULT_VOICE_ID)
+        tts = self._get_tts_provider()
+        current_default = getattr(tts, "default_voice", DEFAULT_VOICE_ID) if tts else DEFAULT_VOICE_ID
+        voices = tts.list_voices() if tts and hasattr(tts, "list_voices") else list_voices()
         return web.json_response({
             "ok": True,
             "default_voice": current_default,
-            "voices": list_voices(),
+            "voices": voices,
+            "provider": type(tts).__name__ if tts else None,
         })
 
     async def _handle_stt(self, request: web.Request) -> web.Response:
-        """Transcribe uploaded audio (WAV, WEBM, OGG) using local Parakeet STT."""
+        """Transcribe uploaded audio (WAV, WEBM, OGG, MP4) using the active STT provider."""
         if not self._verify_auth(request):
+            logger.warning("Gateway /api/stt: unauthorized request")
             return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
 
-        voice_mgr = getattr(self.agent_loop, "voice", None)
-        stt = getattr(voice_mgr, "stt", None) if voice_mgr else None
-        if not stt or not getattr(stt, "is_available", False):
-            return web.json_response({"ok": False, "error": "Parakeet STT is not available on host"}, status=503)
-        if self._local_work_in_progress():
+        stt = self._get_stt_provider()
+        if not stt:
+            logger.warning("Gateway /api/stt: no active/available STT provider on host")
+            return web.json_response({"ok": False, "error": "Speech-to-text is not available on host"}, status=503)
+        if self._stt_uses_local_gpu(stt) and self._local_work_in_progress():
+            logger.info("Gateway /api/stt: blocked (409) because local GPU work is in progress")
             return web.json_response({"ok": False, "error": self._local_work_message()}, status=409)
 
         audio_bytes = b""
+        part_filename = ""
         content_type = request.content_type or ""
 
         if "multipart/form-data" in content_type:
@@ -1409,25 +1606,52 @@ class RemoteGatewayServer:
                 if part is None:
                     break
                 if part.name in ("audio", "file"):
+                    part_filename = part.filename or ""
                     audio_bytes = await part.read()
                     break
         else:
             audio_bytes = await request.read()
 
         if not audio_bytes:
+            logger.warning("Gateway /api/stt: empty audio payload (content_type=%s)", content_type)
             return web.json_response({"ok": False, "error": "Empty audio data received"}, status=400)
+
+        logger.info(
+            "Gateway /api/stt: received %d bytes (content_type=%s, provider=%s)",
+            len(audio_bytes),
+            content_type,
+            type(stt).__name__,
+        )
+
+        # Pick an extension matching the uploaded audio container so ffmpeg demuxes cleanly
+        ct_lower = content_type.lower()
+        fn_lower = part_filename.lower()
+        if fn_lower.endswith((".webm", ".ogg", ".mp4", ".m4a", ".wav")):
+            in_suffix = os.path.splitext(fn_lower)[1]
+        elif "webm" in ct_lower:
+            in_suffix = ".webm"
+        elif "ogg" in ct_lower:
+            in_suffix = ".ogg"
+        elif "mp4" in ct_lower or "m4a" in ct_lower:
+            in_suffix = ".mp4"
+        elif "wav" in ct_lower:
+            in_suffix = ".wav"
+        else:
+            in_suffix = ".tmp"
 
         in_path = None
         wav_path = None
         loop = asyncio.get_running_loop()
 
         try:
-            with tempfile.NamedTemporaryFile(suffix=".tmp", delete=False) as tf:
+            with tempfile.NamedTemporaryFile(suffix=in_suffix, delete=False) as tf:
                 tf.write(audio_bytes)
                 in_path = tf.name
 
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
                 wav_path = tf.name
+
+            voice_mgr = getattr(self.agent_loop, "voice", None)
 
             def _convert_and_transcribe():
                 cmd = [
@@ -1439,15 +1663,26 @@ class RemoteGatewayServer:
                     "-c:a", "pcm_s16le",
                     wav_path,
                 ]
-                # Long dictation can take a while to remux into 16 kHz PCM before Parakeet.
+                # Long dictation can take a while to remux into 16 kHz PCM before transcription.
                 proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
                 if proc.returncode != 0:
                     err_msg = proc.stderr.decode("utf-8", errors="replace")[:300]
                     raise RuntimeError(f"Audio conversion failed: {err_msg}")
+                if not os.path.exists(wav_path) or os.path.getsize(wav_path) <= 44:
+                    raise RuntimeError("Converted audio contained no speech samples")
+                stt_turn_fn = getattr(voice_mgr, "stt_turn", None) if voice_mgr else None
+                if callable(stt_turn_fn):
+                    with stt_turn_fn():
+                        return stt.transcribe(wav_path)
                 return stt.transcribe(wav_path)
 
             transcribed = await loop.run_in_executor(None, _convert_and_transcribe)
-            return web.json_response({"ok": True, "text": transcribed})
+            logger.info(
+                "Gateway /api/stt: transcribed %d chars via %s",
+                len(transcribed or ""),
+                type(stt).__name__,
+            )
+            return web.json_response({"ok": True, "text": transcribed, "provider": type(stt).__name__})
         except Exception as exc:
             logger.error("STT transcription error: %s", exc)
             return web.json_response({"ok": False, "error": f"Transcription failed: {exc}"}, status=500)
@@ -2117,6 +2352,26 @@ class RemoteGatewayServer:
     def _on_agent_thought(self, thought: str):
         self.broadcast_event("thought_chunk", self._tag_run({"chunk": thought, "is_thought": True}))
 
+    def _on_telemetry_updated(self, snapshot):
+        self.broadcast_event(
+            "worker_telemetry",
+            {
+                "telemetry": {
+                    "task_id": snapshot.task_id,
+                    "goal": snapshot.goal,
+                    "step_number": snapshot.step_number,
+                    "step_ceiling": snapshot.step_ceiling,
+                    "active_tool": snapshot.active_tool,
+                    "active_tool_args": snapshot.active_tool_args,
+                    "latest_thought": snapshot.latest_thought,
+                    "last_action_result": snapshot.last_action_result,
+                    "elapsed_seconds": round(snapshot.elapsed_seconds(), 1),
+                    "status_label": snapshot.status_label,
+                    "is_active": snapshot.is_active,
+                }
+            },
+        )
+
     def _on_agent_response(self, response: str):
         self.broadcast_event("token_chunk", self._tag_run({"chunk": response, "is_thought": False}))
 
@@ -2319,6 +2574,25 @@ class RemoteGatewayServer:
                                 self._ws_focus[id(ws)] = conv
                             if prompt:
                                 self.dispatch_task(prompt, speak_on_host=speak_host, conversation_id=conv)
+                        elif msg_type in ("intercom_prompt", "send_intercom_prompt"):
+                            text = str(data.get("text") or data.get("prompt") or "").strip()
+                            conv = str(data.get("conversation_id") or "").strip() or self._focus_conversation(ws)
+                            if text:
+                                self._dispatch_intercom_turn(text, conv)
+                        elif msg_type == "steer_task":
+                            directive = str(data.get("directive") or "").strip()
+                            ok = False
+                            if directive and hasattr(self.agent_loop, "steer_task"):
+                                ok = self.agent_loop.steer_task(directive)
+                            await ws.send_json({"event": "steer_result", "ok": ok, "directive": directive})
+                        elif msg_type == "promote_intercom_message":
+                            message_id = str(data.get("message_id") or "").strip()
+                            conv = str(data.get("conversation_id") or "").strip() or self._focus_conversation(ws)
+                            store = getattr(self.agent_loop, "conversation_store", None)
+                            if message_id and conv and store and hasattr(store, "promote_intercom_message"):
+                                ok = store.promote_intercom_message(message_id, conv)
+                                if ok:
+                                    self._on_conversation_changed(conv)
                         elif msg_type == "edit_retry":
                             prompt = str(data.get("prompt", "")).strip()
                             message_id = str(data.get("id") or data.get("message_id") or "").strip()
@@ -2685,6 +2959,8 @@ class RemoteGatewayServer:
                 self.agent_loop.register_callback("on_conversation_changed", self._on_conversation_changed)
                 self.agent_loop.register_callback("on_background_activity", self._on_agent_background_activity)
                 self.agent_loop.register_callback("on_job_focus", self._on_job_focus_changed)
+                if hasattr(self.agent_loop, "telemetry") and self.agent_loop.telemetry:
+                    self.agent_loop.telemetry.add_listener(self._on_telemetry_updated)
             except Exception as e:
                 logger.debug("Could not register all agent callbacks: %s", e)
 
@@ -2712,6 +2988,11 @@ class RemoteGatewayServer:
             self._app.router.add_post("/api/click", self._handle_click)
             self._app.router.add_post("/api/type", self._handle_type)
             self._app.router.add_post("/api/prompt", self._handle_prompt)
+            self._app.router.add_post("/api/intercom/prompt", self._handle_intercom_prompt)
+            self._app.router.add_post("/api/intercom/steer", self._handle_intercom_steer)
+            self._app.router.add_post("/api/intercom/promote", self._handle_intercom_promote)
+            self._app.router.add_get("/api/intercom/telemetry", self._handle_intercom_telemetry)
+            self._app.router.add_get("/api/intercom/history", self._handle_intercom_history)
             self._app.router.add_post("/api/edit_retry", self._handle_edit_retry)
             self._app.router.add_post("/api/stop", self._handle_stop)
             self._app.router.add_post("/api/cancel", self._handle_stop)

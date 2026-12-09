@@ -38,6 +38,21 @@ export interface ChatMessage {
   timestamp: number;
   streaming?: boolean;
   isHistorical?: boolean;
+  thread?: 'main' | 'intercom';
+}
+
+export interface WorkerTelemetry {
+  task_id: string;
+  goal: string;
+  step_number: number;
+  step_ceiling: number;
+  active_tool?: string | null;
+  active_tool_args?: Record<string, any> | null;
+  latest_thought?: string;
+  last_action_result?: string | null;
+  elapsed_seconds: number;
+  status_label: string;
+  is_active: boolean;
 }
 
 export interface ConversationItem {
@@ -91,6 +106,7 @@ export interface InboundWSEvent {
   integrations?: Array<{ name: string }>;
   integration_focus?: string | null;
   running?: RunningJobInfo[];
+  telemetry?: WorkerTelemetry;
 }
 
 export interface PrimaryJobInfo {
@@ -168,8 +184,14 @@ export interface OutboundWSMessage {
     | 'get_history'
     | 'sync'
     | 'edit_retry'
-    | 'get_job_focus';
+    | 'get_job_focus'
+    | 'send_intercom_prompt'
+    | 'steer_task'
+    | 'promote_intercom_message';
   prompt?: string;
+  directive?: string;
+  message_id?: string;
+  text?: string;
   id?: string;
   message_index?: number;
   approved?: boolean;

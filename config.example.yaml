@@ -72,13 +72,34 @@ integrations:
 
 voice:
   enabled: true
-  # Shares OptimalX Desktop's voice venv (run OptimalX voice/python/setup.sh once).
+  # Pluggable Text-to-Speech (TTS) Engine
+  tts:
+    backend: "native"             # "native" (Kokoro-82M in-process) | "openai_compatible" (Kokoro-FastAPI, AllTalk, CosyVoice, etc.)
+    base_url: "http://127.0.0.1:8880/v1"  # Used when backend is "openai_compatible"
+    api_key: "none"
+    model: "kokoro"
+    voice: "bm_george"            # Kokoro voice (54 voices: bm_george, af_bella, am_adam, etc.)
+    speed: 1.0
+    device: "cpu"                 # "cpu" | "cuda" (for native Kokoro backend)
+    timeout_seconds: 45
+
+  # Pluggable Speech-to-Text (STT) Engine
+  stt:
+    backend: "native"             # "native" (Parakeet INT8 in-process) | "openai_compatible" (Faster-Whisper-Server, Whisper API, etc.)
+    base_url: "http://127.0.0.1:8000/v1"  # Used when backend is "openai_compatible"
+    api_key: "none"
+    model: "whisper-large-v3-turbo"
+    language: "en"
+    device: "cpu"                 # "cpu" | "cuda" (for native Parakeet backend)
+    timeout_seconds: 60
+
+  # Shares OptimalX Desktop's voice venv for native in-process fallback
   python_path: null               # Auto: ~/OptimalX/voice/venv/bin/python, then ~/.venvs/optimalx-voice
   optimalx_voice_dir: null        # Auto: repo OptimalX_Voice/voice/python, then ~/OptimalX/electron/voice/python
-  tts_voice: "bm_george"          # Kokoro voice (54 voices: bm_george, af_bella, am_adam, etc.)
+  tts_voice: "bm_george"          # Fallback default Kokoro voice
   tts_speed: 1.0
-  device: "cpu"                  # Kokoro TTS on CPU (GPU for Ollama LLM)
-  stt_device: "cpu"              # Parakeet INT8 on CPU (use cuda only with inference_slot; long audio chunked at 60s)
+  device: "cpu"                  # Fallback default Kokoro device
+  stt_device: "cpu"              # Fallback default Parakeet device
   push_to_talk_hotkey: "<ctrl>+<alt>+<space>"
   auto_speak_responses: true     # Speak every chat reply aloud (OptimalX growing windows: 80-140, 160-220, 380)
   auto_submit_transcription: true  # Send push-to-talk transcripts as the next chat turn

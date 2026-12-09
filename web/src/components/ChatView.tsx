@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
-import { ChatMessage, SharedFile } from '../types/gateway';
+import { ChatMessage, SharedFile, WorkerTelemetry } from '../types/gateway';
 import { ThoughtAccordion } from './ThoughtAccordion';
 import { MarkdownRenderer, copyToClipboard, markdownToPlainText } from './MarkdownRenderer';
 import {
@@ -30,6 +30,8 @@ import {
   SkipForward,
   ChevronDown,
   ChevronUp,
+  Radio,
+  Pin,
 } from 'lucide-react';
 import { SharedFiles } from './SharedFiles';
 
@@ -79,6 +81,12 @@ interface ChatViewProps {
   onRefreshSync?: () => void;
   isSyncing?: boolean;
   onRecordingChange?: (isRecording: boolean) => void;
+  onSttActiveChange?: (active: boolean) => void;
+  workerTelemetry?: WorkerTelemetry | null;
+  onSendIntercom?: (text: string) => void;
+  onSteerTask?: (directive: string) => void;
+  onPromoteIntercom?: (messageId: string) => void;
+  onViewScreen?: () => void;
 }
 
 function parseEmbeddedThoughts(
@@ -144,8 +152,28 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onRefreshSync,
   isSyncing = false,
   onRecordingChange,
+  onSttActiveChange,
+  workerTelemetry = null,
+  onSendIntercom,
+  onSteerTask,
+  onPromoteIntercom,
+  onViewScreen,
 }) => {
   const [inputText, setInputText] = useState('');
+  const [activeChannel, setActiveChannel] = useState<'task' | 'intercom'>('task');
+  const [intercomOpen, setIntercomOpen] = useState(false);
+  const [intercomHeight, setIntercomHeight] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('eidos_intercom_height'));
+      if (Number.isFinite(saved) && saved >= 96 && saved <= 700) return saved;
+    } catch {
+      /* ignore */
+    }
+    return 220;
+  });
+  const intercomHeightRef = useRef(intercomHeight);
+  intercomHeightRef.current = intercomHeight;
+  const [promotedIntercomIds, setPromotedIntercomIds] = useState<Record<string, boolean>>({});
   const [isExpanded, setIsExpanded] = useState(false);
   const [composerCollapsed, setComposerCollapsed] = useState<boolean>(() => {
     try {
@@ -156,11 +184,87 @@ export const ChatView: React.FC<ChatViewProps> = ({
   });
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
-  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [pendingSttCount, setPendingSttCount] = useState(0);
+  const isTranscribing = pendingSttCount > 0;
+  const isRecordingRef = useRef(false);
+  isRecordingRef.current = isRecording;
+  const pendingSttCountRef = useRef(0);
+  pendingSttCountRef.current = pendingSttCount;
 
   useEffect(() => {
     onRecordingChange?.(isRecording);
   }, [isRecording, onRecordingChange]);
+
+  useEffect(() => {
+    onSttActiveChange?.(isRecording || pendingSttCount > 0);
+  }, [isRecording, pendingSttCount, onSttActiveChange]);
+
+  const workerMessages = React.useMemo(
+    () => messages.filter((m) => m.thread !== 'intercom'),
+    [messages]
+  );
+  const intercomMessages = React.useMemo(
+    () => messages.filter((m) => m.thread === 'intercom'),
+    [messages]
+  );
+  const intercomScrollRef = useRef<HTMLDivElement>(null);
+  const prevIntercomCountRef = useRef<number | null>(null);
+  const prevConvForIntercomRef = useRef<string | null | undefined>(conversationId);
+
+  useEffect(() => {
+    if (prevConvForIntercomRef.current !== conversationId) {
+      prevConvForIntercomRef.current = conversationId;
+      prevIntercomCountRef.current = null;
+      setIntercomOpen(false);
+      setPromotedIntercomIds({});
+    }
+  }, [conversationId]);
+
+  useEffect(() => {
+    if (prevIntercomCountRef.current === null) {
+      prevIntercomCountRef.current = intercomMessages.length;
+      return;
+    }
+    if (intercomMessages.length > prevIntercomCountRef.current) {
+      setIntercomOpen(true);
+    }
+    prevIntercomCountRef.current = intercomMessages.length;
+  }, [intercomMessages.length]);
+
+  useEffect(() => {
+    if (!intercomOpen) return;
+    const el = intercomScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [intercomOpen, intercomMessages.length]);
+
+  const startIntercomResize = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = intercomHeightRef.current;
+    const maxH = typeof window !== 'undefined' ? Math.max(240, Math.round(window.innerHeight * 0.65)) : 520;
+
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(96, Math.min(maxH, Math.round(startH + (ev.clientY - startY))));
+      setIntercomHeight(next);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      try {
+        localStorage.setItem('eidos_intercom_height', String(intercomHeightRef.current));
+      } catch {
+        /* ignore */
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }, []);
   const [recordingDuration, setRecordingDuration] = useState(0);
   const [autoSubmitVoice, setAutoSubmitVoice] = useState<boolean>(() => {
     return localStorage.getItem('eidos_auto_submit_voice') !== 'false';
@@ -186,6 +290,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const cancelledRef = useRef<boolean>(false);
+  const activeCancelFlagRef = useRef<{ cancelled: boolean }>({ cancelled: false });
+  const startingRecordingRef = useRef<boolean>(false);
+  const sttQueueRef = useRef<Promise<void>>(Promise.resolve());
   const recordingTimerRef = useRef<number | null>(null);
   const micArmedPlaybackRef = useRef(false);
   const preparePlaybackRef = useRef(onPreparePlayback);
@@ -410,20 +517,74 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   }, []);
 
+  const submitText = useCallback(
+    (rawText: string, skipFiles: boolean = false) => {
+      if ((isThinking && activeChannel !== 'intercom' && !parallelActions && !onSendIntercom) || isUploading) return;
+      const text = rawText.trim();
+      if (!text && (skipFiles || pendingFiles.length === 0)) return;
+      followLatest();
+
+      const isSlashIntercom = text.startsWith('/intercom ') || text.startsWith('/chat ');
+      const isSlashSteer = text.startsWith('/steer ');
+
+      if (isSlashIntercom) {
+        const clean = text.replace(/^\/(?:intercom|chat)\s+/, '').trim();
+        setIntercomOpen(true);
+        onSendIntercom?.(clean);
+        setInputText('');
+        applyComposerCollapse();
+        return;
+      }
+
+      if (isSlashSteer) {
+        const directive = text.slice(7).trim();
+        setIntercomOpen(true);
+        onSteerTask?.(directive);
+        onSendIntercom?.(`Please tell the worker: ${directive}`);
+        setInputText('');
+        applyComposerCollapse();
+        return;
+      }
+
+      if (activeChannel === 'intercom' || (isThinking && onSendIntercom && !parallelActions)) {
+        setIntercomOpen(true);
+        onSendIntercom?.(text);
+        setInputText('');
+        applyComposerCollapse();
+        return;
+      }
+
+      if (autoSpeak) onPreparePlayback?.();
+      if (skipFiles || pendingFiles.length === 0) {
+        onSendMessage(text);
+        setInputText('');
+        applyComposerCollapse();
+        return;
+      }
+      void uploadAndSend(text);
+    },
+    [
+      isThinking,
+      activeChannel,
+      parallelActions,
+      onSendIntercom,
+      onSteerTask,
+      isUploading,
+      pendingFiles.length,
+      followLatest,
+      applyComposerCollapse,
+      autoSpeak,
+      onPreparePlayback,
+      onSendMessage,
+    ]
+  );
+
+  const submitTextRef = useRef(submitText);
+  submitTextRef.current = submitText;
+
   const handleSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (isThinking || isUploading) return;
-    const text = inputText.trim();
-    if (!text && pendingFiles.length === 0) return;
-    followLatest();
-    if (autoSpeak) onPreparePlayback?.();
-    if (pendingFiles.length === 0) {
-      onSendMessage(text);
-      setInputText('');
-      applyComposerCollapse();
-      return;
-    }
-    void uploadAndSend(text);
+    submitText(inputText);
   };
 
   const uploadAndSend = async (text: string) => {
@@ -469,15 +630,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
     });
   };
 
-  // Continuous audio capture via MediaRecorder -> Server-side Parakeet STT
+  // Continuous audio capture via MediaRecorder -> Gateway STT provider
   const startRecording = useCallback(async () => {
+    if (startingRecordingRef.current) return;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia) {
       setMicNotice('Audio recording is not supported in this browser. Ensure HTTPS is active.');
       return;
     }
 
+    startingRecordingRef.current = true;
     try {
       cancelledRef.current = false;
+      const sessionCancel = { cancelled: false };
+      activeCancelFlagRef.current = sessionCancel;
+
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -486,12 +655,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
         },
       });
       mediaStreamRef.current = stream;
-      audioChunksRef.current = [];
+      const sessionChunks: Blob[] = [];
+      audioChunksRef.current = sessionChunks;
 
       // Handle physical track termination (e.g. mic hardware disconnect)
       stream.getAudioTracks().forEach((track) => {
         track.onended = () => {
-          if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+          if (mediaRecorderRef.current === recorder && recorder.state !== 'inactive') {
             stopRecording();
           }
         };
@@ -515,83 +685,131 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
       recorder.ondataavailable = (event) => {
         if (event.data && event.data.size > 0) {
-          audioChunksRef.current.push(event.data);
+          sessionChunks.push(event.data);
         }
       };
 
-      recorder.onstop = async () => {
-        // Stop physical microphone hardware tracks
+      recorder.onerror = (event: any) => {
+        console.error('MediaRecorder error:', event?.error || event);
         stream.getTracks().forEach((track) => track.stop());
         setIsRecording(false);
-
-        if (cancelledRef.current) {
-          cancelledRef.current = false;
-          audioChunksRef.current = [];
+        if (pendingSttCountRef.current === 0) {
           releaseMicPlayback();
-          return;
         }
-
-        if (audioChunksRef.current.length === 0) return;
-
-        const audioBlob = new Blob(audioChunksRef.current, {
-          type: mimeType || 'audio/webm',
-        });
-        audioChunksRef.current = [];
-
-        // Check if recording was too short / empty (< 600 bytes)
-        if (audioBlob.size < 600) {
-          setMicNotice('Recording was too short to transcribe.');
-          setTimeout(() => setMicNotice(null), 3000);
-          releaseMicPlayback();
-          return;
-        }
-
-        setIsTranscribing(true);
-        try {
-          const sttUrl = token ? `/api/stt?token=${encodeURIComponent(token)}` : '/api/stt';
-          const res = await fetch(sttUrl, {
-            method: 'POST',
-            headers: {
-              'Content-Type': audioBlob.type,
-              ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            },
-            body: audioBlob,
-          });
-
-          if (!res.ok) {
-            const err = await res.json().catch(() => ({}));
-            throw new Error(err.error || `STT transcription failed (${res.status})`);
-          }
-
-          const data = await res.json();
-          const transcribed = (data.text || '').trim();
-          if (transcribed) {
-            if (autoSubmitVoice) {
-              setInputText('');
-              micArmedPlaybackRef.current = false;
-              followLatest();
-              onSendMessage(transcribed);
-              applyComposerCollapse();
-            } else {
-              setInputText((prev) => (prev ? `${prev} ${transcribed}` : transcribed));
-              releaseMicPlayback();
-            }
-          } else {
-            setMicNotice('No speech detected in audio.');
-            setTimeout(() => setMicNotice(null), 3000);
-            releaseMicPlayback();
-          }
-        } catch (err: any) {
-          console.error('Host Parakeet STT error:', err);
-          setMicNotice(`Host Parakeet STT error: ${err.message || 'Transcription failed'}`);
-          releaseMicPlayback();
-        } finally {
-          setIsTranscribing(false);
-        }
+        setMicNotice(`Microphone recording error: ${event?.error?.message || 'Could not record audio.'}`);
       };
 
-      // Request slices every 500ms
-      recorder.start(500);
+      recorder.onstop = () => {
+        // Stop physical microphone hardware tracks
+        stream.getTracks().forEach((track) => track.stop());
+        if (mediaStreamRef.current === stream) {
+          mediaStreamRef.current = null;
+        }
+        if (mediaRecorderRef.current === recorder) {
+          mediaRecorderRef.current = null;
+        }
+        setIsRecording(false);
+
+        if (sessionCancel.cancelled || cancelledRef.current) {
+          cancelledRef.current = false;
+          sessionChunks.length = 0;
+          if (pendingSttCountRef.current === 0) {
+            releaseMicPlayback();
+          }
+          return;
+        }
+
+        if (sessionChunks.length === 0) {
+          if (pendingSttCountRef.current === 0) {
+            releaseMicPlayback();
+          }
+          setMicNotice('No microphone audio was captured. Check mic input or hold slightly longer.');
+          setTimeout(() => setMicNotice(null), 4000);
+          return;
+        }
+
+        const blobType = mimeType || recorder.mimeType || 'audio/webm';
+        const audioBlob = new Blob(sessionChunks, {
+          type: blobType,
+        });
+        sessionChunks.length = 0;
+
+        // Check if recording was too short / empty (< 200 bytes)
+        if (audioBlob.size < 200) {
+          setMicNotice('Recording was too short to transcribe.');
+          setTimeout(() => setMicNotice(null), 3000);
+          if (pendingSttCountRef.current === 0) {
+            releaseMicPlayback();
+          }
+          return;
+        }
+
+        // Queue STT transcription strictly FIFO so a new dictation never cuts off an active STT.
+        pendingSttCountRef.current += 1;
+        setPendingSttCount((n) => n + 1);
+        sttQueueRef.current = sttQueueRef.current
+          .catch(() => undefined)
+          .then(async () => {
+            try {
+              const ext = blobType.includes('ogg')
+                ? 'ogg'
+                : blobType.includes('mp4')
+                ? 'mp4'
+                : blobType.includes('wav')
+                ? 'wav'
+                : 'webm';
+              const formData = new FormData();
+              formData.append('audio', audioBlob, `recording.${ext}`);
+
+              const sttUrl = token ? `/api/stt?token=${encodeURIComponent(token)}` : '/api/stt';
+              const res = await fetch(sttUrl, {
+                method: 'POST',
+                headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+                body: formData,
+              });
+
+              if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                throw new Error(err.error || `STT transcription failed (${res.status})`);
+              }
+
+              const data = await res.json();
+              const transcribed = (data.text || '').trim();
+              if (transcribed) {
+                if (autoSubmitVoiceRef.current) {
+                  setInputText('');
+                  micArmedPlaybackRef.current = false;
+                  followLatest();
+                  submitTextRef.current(transcribed, true);
+                  applyComposerCollapse();
+                } else {
+                  setInputText((prev) => (prev ? `${prev} ${transcribed}` : transcribed));
+                  if (!isRecordingRef.current && pendingSttCountRef.current <= 1) {
+                    releaseMicPlayback();
+                  }
+                }
+              } else {
+                setMicNotice('No speech detected in audio.');
+                setTimeout(() => setMicNotice(null), 3000);
+                if (!isRecordingRef.current && pendingSttCountRef.current <= 1) {
+                  releaseMicPlayback();
+                }
+              }
+            } catch (err: any) {
+              console.error('Speech-to-text error:', err);
+              setMicNotice(`Speech-to-text error: ${err.message || 'Transcription failed'}`);
+              if (!isRecordingRef.current && pendingSttCountRef.current <= 1) {
+                releaseMicPlayback();
+              }
+            } finally {
+              pendingSttCountRef.current = Math.max(0, pendingSttCountRef.current - 1);
+              setPendingSttCount((n) => Math.max(0, n - 1));
+            }
+          });
+      };
+
+      // Request slices every 250ms so even brief recordings flush chunks reliably
+      recorder.start(250);
       setIsRecording(true);
       setMicNotice(null);
     } catch (err: any) {
@@ -605,28 +823,38 @@ export const ChatView: React.FC<ChatViewProps> = ({
       } else {
         setMicNotice(`Could not access microphone: ${err.message}`);
       }
+    } finally {
+      startingRecordingRef.current = false;
     }
-  }, [token, autoSubmitVoice, onSendMessage, applyComposerCollapse, followLatest]);
+  }, [token, applyComposerCollapse, followLatest]);
 
   const stopRecording = useCallback(() => {
-    if (
+    const shouldArmPlayback =
       autoSpeakRef.current &&
       autoSubmitVoiceRef.current &&
       mediaRecorderRef.current &&
-      mediaRecorderRef.current.state !== 'inactive'
-    ) {
-      micArmedPlaybackRef.current = true;
-      preparePlaybackRef.current?.();
-    }
+      mediaRecorderRef.current.state !== 'inactive';
+
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        if (mediaRecorderRef.current.state === 'recording') {
+          mediaRecorderRef.current.requestData();
+        }
+      } catch {}
       try {
         mediaRecorderRef.current.stop();
       } catch {}
+    }
+
+    if (shouldArmPlayback) {
+      micArmedPlaybackRef.current = true;
+      preparePlaybackRef.current?.();
     }
   }, []);
 
   const cancelRecording = useCallback(() => {
     cancelledRef.current = true;
+    activeCancelFlagRef.current.cancelled = true;
     audioChunksRef.current = [];
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       try {
@@ -643,10 +871,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const toggleRecording = useCallback(() => {
     if (isRecording) {
       stopRecording();
-    } else if (!isTranscribing) {
-      startRecording();
+    } else {
+      void startRecording();
     }
-  }, [isRecording, isTranscribing, stopRecording, startRecording]);
+  }, [isRecording, stopRecording, startRecording]);
 
   const expandComposer = useCallback(() => {
     setComposerCollapsed((current) => {
@@ -667,10 +895,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const handleCollapsedMic = useCallback(() => {
     expandComposer();
-    if (!isRecording && !isTranscribing) {
+    if (!isRecording) {
       void startRecording();
     }
-  }, [expandComposer, isRecording, isTranscribing, startRecording]);
+  }, [expandComposer, isRecording, startRecording]);
 
   const handleStopSpeech = useCallback(() => {
     onStopAudio?.();
@@ -741,7 +969,201 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
       )}
 
-      {/* Messages Scroll Area */}
+      {/* Live Worker Telemetry Banner */}
+      {workerTelemetry && workerTelemetry.is_active && (
+        <div className="mx-3 mt-2 px-3 py-2 rounded-xl bg-[#21222c] border border-[#bd93f9]/40 flex items-center justify-between gap-2 shadow-md animate-fadeIn text-xs">
+          <div className="flex items-center gap-2 overflow-hidden min-w-0">
+            <span className="inline-block w-2 h-2 rounded-full bg-[#50fa7b] animate-pulse shrink-0"></span>
+            <span className="text-[#bd93f9] font-bold shrink-0">
+              Worker Step {workerTelemetry.step_number}/{workerTelemetry.step_ceiling}:
+            </span>
+            <span className="text-[#f8f8f2]/90 truncate">{workerTelemetry.status_label}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-[#6272a4] font-mono text-[11px]">{Math.round(workerTelemetry.elapsed_seconds)}s</span>
+            {onViewScreen && (
+              <button
+                type="button"
+                onClick={onViewScreen}
+                className="px-2 py-0.5 rounded bg-[#bd93f9]/20 text-[#bd93f9] hover:bg-[#bd93f9]/30 font-medium text-[10px] transition"
+              >
+                Screen
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Collapsible Dropdown Intercom Screen */}
+      <div className="mx-3 mt-2 rounded-xl border border-[#bd93f9]/40 bg-[#191a24] shadow-md overflow-hidden shrink-0">
+        <button
+          type="button"
+          onClick={() => setIntercomOpen((prev) => !prev)}
+          className="w-full flex items-center justify-between gap-2 px-3 py-2 bg-[#21222c] hover:bg-[#282a36] transition text-left"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Radio className="w-3.5 h-3.5 text-[#bd93f9] shrink-0" />
+            <span className="text-xs font-bold text-[#bd93f9] shrink-0">
+              Intercom ({intercomMessages.length})
+            </span>
+            {!intercomOpen && intercomMessages.length > 0 && (
+              <span className="text-[11px] text-[#6272a4] truncate">
+                · {intercomMessages[intercomMessages.length - 1]?.content.replace(/\s+/g, ' ').trim()}
+              </span>
+            )}
+            {!intercomOpen && intercomMessages.length === 0 && (
+              <span className="text-[11px] text-[#6272a4] truncate">
+                · Side-channel chat & steering
+              </span>
+            )}
+          </div>
+          {intercomOpen ? (
+            <ChevronUp className="w-4 h-4 text-[#bd93f9] shrink-0" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-[#6272a4] shrink-0" />
+          )}
+        </button>
+
+        {intercomOpen && (
+          <>
+          <div
+            ref={intercomScrollRef}
+            style={{ height: `${intercomHeight}px` }}
+            className="overflow-y-auto p-3 space-y-2.5 border-t border-[#44475a]/50 bg-[#181922]"
+          >
+            {intercomMessages.length === 0 ? (
+              <p className="text-[11px] text-[#6272a4] text-center py-4">
+                No Intercom messages yet. Use the chat box or Mic below in Intercom mode (or while Worker is busy) to chat here without cluttering the Worker log.
+              </p>
+            ) : (
+              intercomMessages.map((msg) => {
+                const isIcUser = msg.role === 'user';
+                const { cleanContent } = isIcUser
+                  ? { cleanContent: msg.content }
+                  : parseEmbeddedThoughts(msg.content, msg.thoughts || []);
+                const isIcBuffering = isBuffering && playingMessageId === msg.id;
+                const isIcActive = Boolean(
+                  playbackActive && playingMessageId === msg.id && (isPlaying || isPaused || isBuffering)
+                );
+                const isIcPlaying = isIcActive && !isIcBuffering;
+                const isPromoted = Boolean(promotedIntercomIds[msg.id]);
+
+                return (
+                  <div
+                    key={msg.id}
+                    className={`flex gap-2 ${isIcUser ? 'justify-end' : 'justify-start'}`}
+                  >
+                    {!isIcUser && (
+                      <div className="w-6 h-6 rounded-lg bg-[#bd93f9]/20 border border-[#bd93f9]/40 flex items-center justify-center text-[#bd93f9] shrink-0 mt-0.5">
+                        <Radio className="w-3.5 h-3.5" />
+                      </div>
+                    )}
+                    <div
+                      className={`max-w-[85%] rounded-xl px-3 py-2 text-xs shadow-sm ${
+                        isIcUser
+                          ? 'bg-[#2a283e] border border-[#bd93f9]/40 text-[#f8f8f2] rounded-tr-none'
+                          : 'bg-[#21222c] border border-[#44475a] text-[#f8f8f2] rounded-tl-none'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-[#bd93f9]">
+                          {isIcUser ? 'You → Intercom' : 'Intercom'}
+                        </span>
+                        <div className="flex items-center gap-1.5 text-[#6272a4]">
+                          {onPromoteIntercom && (
+                            <button
+                              type="button"
+                              disabled={isPromoted}
+                              onClick={() => {
+                                setPromotedIntercomIds((prev) => ({ ...prev, [msg.id]: true }));
+                                onPromoteIntercom(msg.id);
+                              }}
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold transition flex items-center gap-0.5 ${
+                                isPromoted
+                                  ? 'text-[#50fa7b]'
+                                  : 'text-[#bd93f9] hover:text-[#50fa7b] hover:bg-[#bd93f9]/10'
+                              }`}
+                              title="Promote into Worker task workflow"
+                            >
+                              <Pin className="w-3 h-3" />
+                              <span>{isPromoted ? 'Promoted' : 'Promote'}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleCopy(msg.id, cleanContent || msg.content)}
+                            className="p-0.5 hover:text-[#f8f8f2] transition"
+                            title="Copy message"
+                          >
+                            {copiedId === msg.id ? (
+                              <Check className="w-3 h-3 text-[#50fa7b]" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                          </button>
+                          {!isIcUser && onPlayAudio && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isIcActive) {
+                                  onStopAudio?.();
+                                } else {
+                                  onPlayAudio(cleanContent || msg.content, msg.id);
+                                }
+                              }}
+                              className={`p-0.5 rounded transition ${
+                                isIcPlaying
+                                  ? 'text-[#ff5555]'
+                                  : isIcBuffering
+                                  ? 'text-[#bd93f9]'
+                                  : 'hover:text-[#bd93f9]'
+                              }`}
+                              title={isIcPlaying ? 'Stop speech playback' : 'Read aloud on this device'}
+                            >
+                              {isIcBuffering ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : isIcPlaying ? (
+                                <Square className="w-3 h-3 fill-current" />
+                              ) : (
+                                <Volume2 className="w-3 h-3" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="select-text">
+                        {isIcUser ? (
+                          <div className="whitespace-pre-wrap leading-relaxed">{msg.content}</div>
+                        ) : (
+                          <MarkdownRenderer content={cleanContent || msg.content} />
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            title="Drag to resize Intercom window (double-click to reset)"
+            onPointerDown={startIntercomResize}
+            onDoubleClick={() => {
+              setIntercomHeight(220);
+              try {
+                localStorage.setItem('eidos_intercom_height', '220');
+              } catch {}
+            }}
+            className="h-3 w-full cursor-row-resize touch-none flex items-center justify-center bg-[#21222c] hover:bg-[#2a2c3d] border-t border-[#44475a]/60 transition select-none"
+          >
+            <span className="w-10 h-1 rounded-full bg-[#6272a4]/70" />
+          </div>
+          </>
+        )}
+      </div>
+
+      {/* Messages Scroll Area (Worker Thread) */}
       <div className="relative flex-1 min-h-0">
       <div
         ref={messagesContainerRef}
@@ -751,7 +1173,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         onTouchMove={handleMessagesTouchMove}
         className="h-full overflow-y-auto overflow-anchor-none p-4 space-y-4"
       >
-        {messages.length === 0 ? (
+        {workerMessages.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-center p-6 text-[#6272a4]">
             <div className="w-14 h-14 rounded-2xl bg-[#282a36] border border-[#44475a] flex items-center justify-center text-[#bd93f9] mb-3 shadow-lg">
               <Bot className="w-8 h-8" />
@@ -787,8 +1209,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </div>
           </div>
         ) : (
-          messages.map((msg, messageIndex) => {
+          workerMessages.map((msg) => {
+            const messageIndex = messages.indexOf(msg);
             const isUser = msg.role === 'user';
+            const isIntercom = msg.thread === 'intercom';
             const isEditing = isUser && editingId === msg.id;
             const { cleanContent, allThoughts } = isUser
               ? { cleanContent: msg.content, allThoughts: [] }
@@ -812,15 +1236,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 className={`flex gap-2.5 ${isUser ? 'justify-end' : 'justify-start'} animate-fadeIn`}
               >
                 {!isUser && (
-                  <div className="w-7 h-7 rounded-lg bg-[#bd93f9]/20 border border-[#bd93f9]/40 flex items-center justify-center text-[#bd93f9] shrink-0 mt-0.5">
-                    <Bot className="w-4 h-4" />
+                  <div className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                    isIntercom
+                      ? 'bg-[#bd93f9]/30 border border-[#bd93f9] text-[#bd93f9]'
+                      : 'bg-[#bd93f9]/20 border border-[#bd93f9]/40 text-[#bd93f9]'
+                  }`}>
+                    {isIntercom ? <Radio className="w-4 h-4" /> : <Bot className="w-4 h-4" />}
                   </div>
                 )}
 
                 <div
                   className={`min-w-0 rounded-2xl px-4 py-3 text-xs leading-relaxed relative group ${
                     isUser
-                      ? 'max-w-[88%] sm:max-w-xl bg-[#bd93f9] text-[#1e1f29] font-medium rounded-tr-none'
+                      ? isIntercom
+                        ? 'max-w-[88%] sm:max-w-xl bg-[#232236] border border-[#bd93f9] text-[#f8f8f2] font-medium rounded-tr-none'
+                        : 'max-w-[88%] sm:max-w-xl bg-[#bd93f9] text-[#1e1f29] font-medium rounded-tr-none'
+                      : isIntercom
+                      ? 'max-w-[calc(100%-2.75rem)] bg-[#232236] border border-[#bd93f9] text-[#f8f8f2] rounded-tl-none shadow-md'
                       : 'max-w-[calc(100%-2.75rem)] bg-[#282a36] border border-[#44475a] text-[#f8f8f2] rounded-tl-none shadow-md'
                   }`}
                 >
@@ -956,6 +1388,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           <RotateCcw className="w-3 h-3" />
                           Retry
                         </button>
+                        {isIntercom && onPromoteIntercom && (
+                          <button
+                            type="button"
+                            onClick={() => onPromoteIntercom(msg.id)}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] font-semibold text-[#bd93f9] hover:bg-[#bd93f9]/20"
+                            title="Promote into task workflow"
+                          >
+                            <Pin className="w-3 h-3" />
+                            Promote
+                          </button>
+                        )}
                       </div>
                     )
                   )}
@@ -963,6 +1406,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   {/* Action Row for Assistant Messages */}
                   {!isUser && !msg.streaming && (
                     <div className="flex items-center justify-end gap-2.5 mt-2 pt-1 border-t border-[#44475a]/40 text-[#6272a4]">
+                      {isIntercom && onPromoteIntercom && (
+                        <button
+                          type="button"
+                          onClick={() => onPromoteIntercom(msg.id)}
+                          className="px-1.5 py-0.5 rounded text-[11px] font-semibold text-[#bd93f9] hover:text-[#50fa7b] hover:bg-[#bd93f9]/10 transition active:scale-95 flex items-center gap-1"
+                          title="Promote into task workflow"
+                        >
+                          <Pin className="w-3 h-3" />
+                          <span>Promote</span>
+                        </button>
+                      )}
                       {onEditRetry && (
                         <button
                           type="button"
@@ -987,7 +1441,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         )}
                       </button>
 
-                      {/* Kokoro TTS Playback on Phone (Approach A) */}
+                      {/* TTS Playback on Phone */}
                       {onPlayAudio && (
                         <button
                           onClick={() => {
@@ -1006,10 +1460,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           }`}
                           title={
                             isThisMsgBuffering
-                              ? 'Synthesizing Kokoro speech...'
+                              ? 'Synthesizing speech...'
                               : isThisMsgPlaying
                               ? 'Stop speech playback'
-                              : 'Read aloud on this device (Kokoro TTS)'
+                              : 'Read aloud on this device'
                           }
                         >
                           {isThisMsgBuffering ? (
@@ -1047,7 +1501,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
         {isTranscribing && (
           <div className="flex items-center gap-2 text-xs text-[#50fa7b] pl-2 animate-pulse">
             <Loader2 className="w-3.5 h-3.5 animate-spin text-[#50fa7b]" />
-            <span>Transcribing your speech with Parakeet STT...</span>
+            <span>
+              {pendingSttCount > 1
+                ? `Transcribing your speech (${pendingSttCount} queued)...`
+                : 'Transcribing your speech...'}
+            </span>
           </div>
         )}
 
@@ -1058,7 +1516,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         )}
 
       </div>
-      {!pinnedToBottom && messages.length > 0 && (
+      {!pinnedToBottom && workerMessages.length > 0 && (
         <button
           type="button"
           onClick={followLatest}
@@ -1110,7 +1568,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 className={`flex items-center gap-1.5 transition active:scale-95 ${
                   autoSpeak ? 'text-[#50fa7b] font-medium' : 'hover:text-[#f8f8f2]'
                 }`}
-                title="Automatically read assistant responses aloud via Kokoro TTS"
+                title="Automatically read assistant responses aloud"
               >
                 {autoSpeak ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
                 <span>Auto-Read: {autoSpeak ? 'ON' : 'OFF'}</span>
@@ -1138,7 +1596,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-[#ff5555] animate-ping" />
               <span className="font-semibold text-[#ff5555]">Recording ({formatDuration(recordingDuration)})</span>
-              <span className="text-[#6272a4] text-[11px] hidden sm:inline">• Continuous Parakeet STT (won't cut out)</span>
+              <span className="text-[#6272a4] text-[11px] hidden sm:inline">• Continuous STT (won't cut out)</span>
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -1162,7 +1620,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
         {isTranscribing && (
           <div className="flex items-center gap-2 px-3 py-2 bg-[#50fa7b]/15 border border-[#50fa7b]/40 rounded-xl text-xs text-[#50fa7b] animate-fadeIn">
             <Loader2 className="w-4 h-4 animate-spin text-[#50fa7b] shrink-0" />
-            <span className="font-medium">Transcribing audio with Parakeet STT...</span>
+            <span className="font-medium">
+              {pendingSttCount > 1
+                ? `Transcribing audio (${pendingSttCount} in queue — tap Dictate to queue another)...`
+                : 'Transcribing audio (tap Dictate to queue another)...'}
+            </span>
           </div>
         )}
 
@@ -1192,6 +1654,42 @@ export const ChatView: React.FC<ChatViewProps> = ({
           onSubmit={handleSubmit}
           className="max-w-3xl mx-auto bg-[#282a36] border border-[#44475a] focus-within:border-[#bd93f9] focus-within:ring-1 focus-within:ring-[#bd93f9]/40 rounded-2xl shadow-lg transition-all flex flex-col overflow-hidden"
         >
+          {/* Channel Selector: Task vs Intercom */}
+          <div className="flex items-center gap-1.5 px-3 pt-2">
+            <button
+              type="button"
+              onClick={() => setActiveChannel('task')}
+              className={`text-[11px] px-2.5 py-0.5 rounded-full font-semibold transition ${
+                activeChannel === 'task'
+                  ? 'bg-[#bd93f9] text-[#282a36]'
+                  : 'bg-[#44475a]/40 text-[#6272a4] hover:text-[#f8f8f2]'
+              }`}
+            >
+              ⚡ Task
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveChannel('intercom');
+                setIntercomOpen(true);
+              }}
+              className={`text-[11px] px-2.5 py-0.5 rounded-full font-semibold flex items-center gap-1 transition ${
+                activeChannel === 'intercom'
+                  ? 'bg-[#bd93f9] text-[#282a36]'
+                  : 'bg-[#44475a]/40 text-[#bd93f9] hover:bg-[#bd93f9]/20'
+              }`}
+            >
+              <Radio className="w-3 h-3" />
+              <span>Intercom</span>
+            </button>
+            {isThinking && (
+              <span className="text-[10px] text-[#50fa7b] ml-auto animate-pulse flex items-center gap-1 font-medium">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#50fa7b]"></span>
+                Worker busy
+              </span>
+            )}
+          </div>
+
           {pendingFiles.length > 0 && (
             <div className="flex flex-wrap gap-1.5 px-3 pt-2">
               {pendingFiles.map((file, index) => (
@@ -1218,17 +1716,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <button
               type="button"
               onClick={handleCollapsedMic}
-              disabled={isTranscribing || (isThinking && !parallelActions)}
+              disabled={isThinking && !parallelActions && activeChannel !== 'intercom' && !onSendIntercom}
               title={
                 isTranscribing
-                  ? 'Transcribing with Parakeet STT...'
+                  ? `Transcribing (${pendingSttCount} queued) — tap to dictate another`
+                  : activeChannel === 'intercom' || (isThinking && onSendIntercom && !parallelActions)
+                  ? 'Dictate message to Intercom'
                   : isThinking && !parallelActions
                   ? 'Dictation waits until the local model is free.'
                   : 'Dictate and open the composer'
               }
               className={`shrink-0 p-2 rounded-xl transition active:scale-95 ${
                 isTranscribing
-                  ? 'text-[#50fa7b] cursor-wait'
+                  ? 'text-[#50fa7b]'
                   : 'text-[#bd93f9] hover:bg-[#bd93f9]/10'
               }`}
             >
@@ -1251,11 +1751,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
               onKeyDown={handleKeyDown}
               placeholder={
                 composerCollapsed
-                  ? 'Message EidosBot...'
+                  ? activeChannel === 'intercom'
+                    ? 'Message Intercom...'
+                    : 'Message EidosBot...'
                   : isRecording
                   ? 'Listening... Speak freely at your pace (tap Finish when done)'
                   : isTranscribing
-                  ? 'Transcribing with Parakeet STT...'
+                  ? 'Transcribing with STT...'
+                  : activeChannel === 'intercom' || (isThinking && !parallelActions)
+                  ? 'Chat with Intercom (brainstorm, ask questions, or steer worker)...'
                   : 'Message EidosBot... (Shift+Enter for newline)'
               }
               className={`w-full bg-transparent text-sm text-[#f8f8f2] placeholder-[#6272a4] leading-relaxed resize-none focus:outline-none transition-[height] duration-100 ease-out ${
@@ -1312,21 +1816,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <button
                 type="button"
                 onClick={toggleRecording}
-                disabled={isTranscribing || (isThinking && !parallelActions)}
+                disabled={isThinking && !parallelActions && activeChannel !== 'intercom' && !onSendIntercom}
                 title={
                   isRecording
                     ? 'Recording in progress... Tap to finish and transcribe'
                     : isTranscribing
-                    ? 'Transcribing with Parakeet STT...'
+                    ? `Transcribing (${pendingSttCount} queued) — tap to record next clip in queue`
+                    : activeChannel === 'intercom' || (isThinking && onSendIntercom && !parallelActions)
+                    ? 'Dictate message to Intercom'
                     : isThinking && !parallelActions
                     ? 'Dictation waits until the local model is free.'
-                    : 'Push to Dictate (Continuous Parakeet STT)'
+                    : 'Push to Dictate'
                 }
                 className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium transition active:scale-95 ${
                   isRecording
                     ? 'bg-[#ff5555] text-white animate-pulse shadow-[0_0_10px_#ff5555]'
                     : isTranscribing
-                    ? 'bg-[#44475a]/60 text-[#50fa7b] cursor-wait'
+                    ? 'bg-[#44475a]/60 text-[#50fa7b]'
                     : 'text-[#bd93f9] hover:bg-[#bd93f9]/10'
                 }`}
               >
@@ -1338,7 +1844,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 ) : isTranscribing ? (
                   <>
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span className="hidden sm:inline">Transcribing...</span>
+                    <span className="hidden sm:inline">
+                      {pendingSttCount > 1 ? `Queued (${pendingSttCount})` : 'Transcribing...'}
+                    </span>
                   </>
                 ) : (
                   <>
@@ -1384,24 +1892,25 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   <span>Stop audio</span>
                 </button>
               )}
-              {isThinking ? (
+              {isThinking && (
                 <button
                   type="button"
                   onClick={handleStopTask}
-                  title="Stop this conversation (Esc)"
+                  title="Stop active worker task (Esc)"
                   className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#ff5555] text-white font-bold text-xs hover:bg-[#ff5555]/90 transition active:scale-95 shadow-md animate-pulse"
                 >
                   <Square className="w-3.5 h-3.5 fill-current" />
-                  <span>Stop</span>
+                  <span>Stop Worker</span>
                 </button>
-              ) : (
+              )}
+              {(!isThinking || activeChannel === 'intercom' || parallelActions) && (
                 <button
                   type="submit"
                   disabled={(!inputText.trim() && pendingFiles.length === 0) || isUploading}
-                  title={pendingFiles.length ? 'Send message and files' : 'Send Message (Enter)'}
+                  title={activeChannel === 'intercom' ? 'Send to Intercom' : pendingFiles.length ? 'Send message and files' : 'Send Message (Enter)'}
                   className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#bd93f9] text-[#1e1f29] font-medium text-xs hover:bg-[#bd93f9]/90 disabled:opacity-30 disabled:cursor-not-allowed transition active:scale-95 shadow-md"
                 >
-                  <span>{isUploading ? 'Sending…' : 'Send'}</span>
+                  <span>{activeChannel === 'intercom' ? 'Intercom' : isUploading ? 'Sending…' : 'Send'}</span>
                   <Send className="w-3.5 h-3.5" />
                 </button>
               )}

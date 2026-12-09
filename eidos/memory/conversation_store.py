@@ -140,6 +140,7 @@ class ConversationStore:
                     isMainThread INTEGER NOT NULL DEFAULT 1,
                     createdAt INTEGER NOT NULL,
                     metadata TEXT,
+                    thread TEXT NOT NULL DEFAULT 'main',
                     FOREIGN KEY (conversationId) REFERENCES Conversation(id) ON DELETE CASCADE,
                     FOREIGN KEY (parentId) REFERENCES Message(id) ON DELETE SET NULL
                 );
@@ -201,7 +202,7 @@ class ConversationStore:
             self._conn.commit()
 
     def _ensure_scope_columns(self) -> None:
-        """Add per-conversation job scope columns on existing databases."""
+        """Add per-conversation job scope and message thread columns on existing databases."""
         columns = {
             row[1] for row in self._conn.execute("PRAGMA table_info(Conversation)").fetchall()
         }
@@ -211,6 +212,15 @@ class ConversationStore:
             self._conn.execute("ALTER TABLE Conversation ADD COLUMN integrationFocus TEXT")
         if "residue" not in columns:
             self._conn.execute("ALTER TABLE Conversation ADD COLUMN residue TEXT")
+
+        msg_columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(Message)").fetchall()
+        }
+        if "thread" not in msg_columns:
+            self._conn.execute("ALTER TABLE Message ADD COLUMN thread TEXT NOT NULL DEFAULT 'main'")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_message_conv_thread ON Message(conversationId, thread);"
+            )
 
     def get_conversation_scope(self, conversation_id: str) -> Optional[Dict[str, Any]]:
         """Return the job scope bound to a conversation.
@@ -307,7 +317,7 @@ class ConversationStore:
                     """
                     SELECT id, content, role, createdAt
                     FROM Message
-                    WHERE conversationId = ?
+                    WHERE conversationId = ? AND (thread = 'main' OR thread IS NULL)
                     ORDER BY createdAt ASC
                     """,
                     (conv_id,),
@@ -492,16 +502,19 @@ class ConversationStore:
         content: str,
         parent_id: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        thread: str = "main",
     ) -> str:
         """
         Append a message to the active conversation.
         Normalizes role to uppercase (USER, ASSISTANT, ERROR, TOOL, THOUGHT, SYSTEM).
-        If conversation title is still default 'New Chat' and role is USER,
+        If conversation title is still default 'New Chat' and role is USER on the main thread,
         automatically derives a clean descriptive title from the prompt.
         """
         msg_id = str(uuid.uuid4())
         role_upper = (role or "ASSISTANT").upper()
         meta_str = json.dumps(metadata) if metadata else None
+        thread_clean = (thread or "main").strip().lower()
+        is_main = 1 if thread_clean == "main" else 0
 
         with self._lock:
             now_ms = self._get_timestamp_ms()
@@ -515,7 +528,7 @@ class ConversationStore:
 
             if current_title is None:
                 # Auto-create conversation container
-                new_title = _generate_title_from_prompt(content) if role_upper == "USER" else "New Chat"
+                new_title = _generate_title_from_prompt(content) if (role_upper == "USER" and is_main) else "New Chat"
                 self._conn.execute(
                     """
                     INSERT INTO Conversation (id, userId, title, modelConfig, createdAt, updatedAt)
@@ -523,8 +536,8 @@ class ConversationStore:
                     """,
                     (conversation_id, "default_user", new_title, "{}", now_ms, now_ms),
                 )
-            elif role_upper == "USER" and (current_title == "New Chat" or not current_title.strip()):
-                # Auto-title conversation on first user turn
+            elif role_upper == "USER" and is_main and (current_title == "New Chat" or not current_title.strip()):
+                # Auto-title conversation on first main-thread user turn
                 new_title = _generate_title_from_prompt(content)
                 self._conn.execute(
                     "UPDATE Conversation SET title = ?, updatedAt = ? WHERE id = ?",
@@ -539,38 +552,71 @@ class ConversationStore:
             # Insert message
             self._conn.execute(
                 """
-                INSERT INTO Message (id, conversationId, parentId, content, role, isMainThread, createdAt, metadata)
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                INSERT INTO Message (id, conversationId, parentId, content, role, isMainThread, createdAt, metadata, thread)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (msg_id, conversation_id, parent_id, content, role_upper, now_ms, meta_str),
+                (msg_id, conversation_id, parent_id, content, role_upper, is_main, now_ms, meta_str, thread_clean),
             )
             self._conn.commit()
 
-        logger.debug("Appended %s message %s to conversation %s", role_upper, msg_id, conversation_id)
+        logger.debug("Appended %s message %s (thread=%s) to conversation %s", role_upper, msg_id, thread_clean, conversation_id)
         return msg_id
+
+    def add_intercom_message(
+        self,
+        conversation_id: str,
+        role: str,
+        content: str,
+        parent_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Append an out-of-band Intercom conversation message (thread='intercom')."""
+        return self.add_message(
+            conversation_id=conversation_id,
+            role=role,
+            content=content,
+            parent_id=parent_id,
+            metadata=metadata,
+            thread="intercom",
+        )
 
     def get_messages(
         self,
         conversation_id: str,
         limit: Optional[int] = None,
+        thread: Optional[str] = "main",
     ) -> List[Dict[str, Any]]:
         """
-        Fetch all messages for a conversation ordered chronologically.
+        Fetch messages for a conversation ordered chronologically.
+        If thread is 'main' (default), returns primary task messages.
+        If thread is 'intercom', returns Intercom sidecar messages.
+        If thread is 'all' or None, returns all messages across threads.
         """
         with self._lock:
             query = """
-                SELECT id, conversationId, parentId, content, role, isMainThread, createdAt, metadata
+                SELECT id, conversationId, parentId, content, role, isMainThread, createdAt, metadata, thread
                 FROM Message
                 WHERE conversationId = ?
-                ORDER BY createdAt ASC
             """
             params: list = [conversation_id]
+            if thread == "main":
+                query += " AND (thread = 'main' OR thread IS NULL)"
+            elif thread == "intercom":
+                query += " AND thread = 'intercom'"
+            elif thread and thread != "all":
+                query += " AND thread = ?"
+                params.append(thread)
+
             if limit is not None and limit > 0:
-                query += " LIMIT ?"
+                query += " ORDER BY createdAt DESC, rowid DESC LIMIT ?"
                 params.append(limit)
+            else:
+                query += " ORDER BY createdAt ASC, rowid ASC"
 
             cursor = self._conn.execute(query, params)
             rows = cursor.fetchall()
+            if limit is not None and limit > 0:
+                rows = list(reversed(rows))
             result = []
             for r in rows:
                 item = dict(r)
@@ -581,6 +627,51 @@ class ConversationStore:
                         pass
                 result.append(item)
             return result
+
+    def get_intercom_messages(
+        self,
+        conversation_id: str,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Fetch chronological Intercom sidecar messages for a conversation."""
+        return self.get_messages(conversation_id, limit=limit, thread="intercom")
+
+    def promote_intercom_message(
+        self,
+        message_id: str,
+        conversation_id: str,
+    ) -> bool:
+        """Promote an Intercom message into the main conversation thread."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, content, role, metadata FROM Message WHERE id = ? AND conversationId = ?",
+                (message_id, conversation_id),
+            ).fetchone()
+            if not row:
+                return False
+
+            now_ms = self._get_timestamp_ms()
+            promoted_id = str(uuid.uuid4())
+            orig_content = row["content"]
+            orig_role = row["role"]
+
+            promoted_content = f"[Promoted from Intercom ({orig_role})]: {orig_content}"
+            promoted_meta = {
+                "promoted_from_id": message_id,
+                "original_role": orig_role,
+                "promoted_at": now_ms,
+            }
+
+            self._conn.execute(
+                """
+                INSERT INTO Message (id, conversationId, parentId, content, role, isMainThread, createdAt, metadata, thread)
+                VALUES (?, ?, ?, ?, 'USER', 1, ?, ?, 'main')
+                """,
+                (promoted_id, conversation_id, message_id, promoted_content, now_ms, json.dumps(promoted_meta)),
+            )
+            self._conn.commit()
+            logger.info("Promoted Intercom message %s into main thread as %s", message_id, promoted_id)
+            return True
 
     def update_message(self, message_id: str, content: str) -> bool:
         """Update content of an existing message."""
