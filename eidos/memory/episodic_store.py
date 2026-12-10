@@ -128,6 +128,7 @@ class EpisodicStore:
                     active_skill TEXT,
                     window_class TEXT,
                     job_id TEXT,
+                    child_job_id TEXT,
                     integration TEXT
                 );
                 """
@@ -208,6 +209,10 @@ class EpisodicStore:
                 self._conn.execute(
                     "ALTER TABLE episodes ADD COLUMN job_id TEXT"
                 )
+            if "child_job_id" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE episodes ADD COLUMN child_job_id TEXT"
+                )
             if "integration" not in cols:
                 self._conn.execute(
                     "ALTER TABLE episodes ADD COLUMN integration TEXT"
@@ -221,6 +226,9 @@ class EpisodicStore:
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_episodes_scope ON episodes(project_name, active_skill, job_id);"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_episodes_job_child ON episodes(job_id, child_job_id);"
             )
             self._conn.commit()
         except Exception as e:
@@ -478,6 +486,7 @@ class EpisodicStore:
                 active_skill_val = getattr(record.metadata, "active_skill", None)
                 window_class_val = getattr(record.metadata, "window_class", None)
                 job_id_val = getattr(record.metadata, "job_id", None)
+                child_job_id_val = getattr(record.metadata, "child_job_id", None)
                 integration_val = getattr(record.metadata, "integration", None)
 
                 if exists:
@@ -492,7 +501,7 @@ class EpisodicStore:
                             is_archived = ?, cluster_id = ?, superseded_by = ?,
                             consolidation_score = ?, project_name = ?,
                             workspace_path = ?, active_skill = ?, window_class = ?,
-                            job_id = ?, integration = ?
+                            job_id = ?, child_job_id = ?, integration = ?
                         WHERE episode_id = ?
                         """,
                         (
@@ -518,6 +527,7 @@ class EpisodicStore:
                             active_skill_val,
                             window_class_val,
                             job_id_val,
+                            child_job_id_val,
                             integration_val,
                             record.episode_id,
                         ),
@@ -543,8 +553,8 @@ class EpisodicStore:
                             embedding_text, full_record_json, embedding_blob, created_at,
                             is_canonical, is_archived, cluster_id, superseded_by,
                             consolidation_score, project_name, workspace_path,
-                            active_skill, window_class, job_id, integration
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            active_skill, window_class, job_id, child_job_id, integration
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             record.episode_id,
@@ -570,6 +580,7 @@ class EpisodicStore:
                             active_skill_val,
                             window_class_val,
                             job_id_val,
+                            child_job_id_val,
                             integration_val,
                         ),
                     )
@@ -610,6 +621,7 @@ class EpisodicStore:
         has_pitfall: bool,
         matched_entity_count: int,
         scope: Optional[TaskScope],
+        cand_child_job_id: Optional[str] = None,
     ) -> Tuple[bool, float, bool]:
         """Evaluate candidate episode against TaskScope environmental boundaries.
 
@@ -672,10 +684,16 @@ class EpisodicStore:
             if scope.active_skill.strip().lower() == cand_skill.strip().lower():
                 boost += 0.10
 
-        # Delta job (+0.25) - only awarded when job_id directly matches
+        # Hierarchical job boost: +0.20 family base, +0.25 exact sub-job, +0.10 parent-level
         if scope.job_id and cand_job_id:
             if scope.job_id.strip().lower() == cand_job_id.strip().lower():
-                boost += 0.25
+                boost += 0.20
+                cand_child_clean = cand_child_job_id.strip().lower() if cand_child_job_id and cand_child_job_id.strip() else None
+                scope_child_clean = scope.child_job_id.strip().lower() if scope.child_job_id and scope.child_job_id.strip() else None
+                if scope_child_clean and cand_child_clean == scope_child_clean:
+                    boost += 0.25
+                elif cand_child_clean is None:
+                    boost += 0.10
 
         # Delta integration (+0.10)
         if scope.integration and cand_integration:
@@ -783,7 +801,7 @@ class EpisodicStore:
                            e.lessons_learned, e.key_actions, e.embedding_blob,
                            e.is_canonical, e.is_archived, e.cluster_id, e.superseded_by,
                            e.consolidation_score, e.project_name, e.workspace_path,
-                           e.active_skill, e.window_class, e.job_id, e.integration
+                           e.active_skill, e.window_class, e.job_id, e.child_job_id, e.integration
                     FROM vec_episodes v
                     JOIN episodes e ON e.episode_id = v.episode_id
                     WHERE v.embedding MATCH ? AND k = ? AND (e.is_archived = 0 OR ?)
@@ -822,7 +840,7 @@ class EpisodicStore:
                                    lessons_learned, key_actions, embedding_blob,
                                    is_canonical, is_archived, cluster_id, superseded_by,
                                    consolidation_score, project_name, workspace_path,
-                                   active_skill, window_class, job_id, integration
+                                   active_skill, window_class, job_id, child_job_id, integration
                             FROM episodes
                             WHERE episode_id IN ({placeholders}) AND (is_archived = 0 OR ?)
                             """,
@@ -844,12 +862,25 @@ class EpisodicStore:
                                lessons_learned, key_actions, embedding_blob,
                                is_canonical, is_archived, cluster_id, superseded_by,
                                consolidation_score, project_name, workspace_path,
-                               active_skill, window_class, job_id, integration
+                               active_skill, window_class, job_id, child_job_id, integration
                         FROM episodes
                         WHERE job_id = ? AND (is_archived = 0 OR ?)
+                        ORDER BY
+                            CASE
+                                WHEN ? IS NOT NULL AND child_job_id = ? THEN 0
+                                WHEN child_job_id IS NULL THEN 1
+                                ELSE 2
+                            END,
+                            timestamp DESC
                         LIMIT ?
                         """,
-                        (scope.job_id, 1 if include_archived else 0, max(top_k * 6, 30)),
+                        (
+                            scope.job_id,
+                            1 if include_archived else 0,
+                            scope.child_job_id,
+                            scope.child_job_id,
+                            max(top_k * 6, 30),
+                        ),
                     )
                     for jr in job_cursor.fetchall():
                         if jr["episode_id"] not in seen_ids:
@@ -906,6 +937,7 @@ class EpisodicStore:
                 has_pitfall=has_pitfall,
                 matched_entity_count=len(matched_ents),
                 scope=scope,
+                cand_child_job_id=r["child_job_id"] if "child_job_id" in r.keys() else None,
             )
             if not keep:
                 continue
@@ -948,6 +980,7 @@ class EpisodicStore:
                 active_skill=r["active_skill"] if "active_skill" in r.keys() else None,
                 window_class=r["window_class"] if "window_class" in r.keys() else None,
                 job_id=r["job_id"] if "job_id" in r.keys() else None,
+                child_job_id=r["child_job_id"] if "child_job_id" in r.keys() else None,
                 integration=r["integration"] if "integration" in r.keys() else None,
                 scope_boost=round(scope_boost, 4),
                 cross_job_shared=cross_job_shared,
@@ -976,7 +1009,7 @@ class EpisodicStore:
                        summary, pitfalls_avoided, lessons_learned, key_actions,
                        embedding_blob, is_canonical, is_archived, cluster_id,
                        superseded_by, consolidation_score, project_name,
-                       workspace_path, active_skill, window_class, job_id, integration
+                       workspace_path, active_skill, window_class, job_id, child_job_id, integration
                 FROM episodes
                 WHERE (is_archived = 0 OR ?)
                 """,
@@ -1004,7 +1037,7 @@ class EpisodicStore:
                                summary, pitfalls_avoided, lessons_learned, key_actions,
                                embedding_blob, is_canonical, is_archived, cluster_id,
                                superseded_by, consolidation_score, project_name,
-                               workspace_path, active_skill, window_class, job_id, integration
+                               workspace_path, active_skill, window_class, job_id, child_job_id, integration
                         FROM episodes
                         WHERE episode_id IN ({placeholders}) AND (is_archived = 0 OR ?)
                         """,
@@ -1056,6 +1089,7 @@ class EpisodicStore:
                 has_pitfall=has_pitfall,
                 matched_entity_count=len(matched_ents),
                 scope=scope,
+                cand_child_job_id=r["child_job_id"] if "child_job_id" in r.keys() else None,
             )
             if not keep:
                 continue
@@ -1098,6 +1132,7 @@ class EpisodicStore:
                 active_skill=r["active_skill"] if "active_skill" in r.keys() else None,
                 window_class=r["window_class"] if "window_class" in r.keys() else None,
                 job_id=r["job_id"] if "job_id" in r.keys() else None,
+                child_job_id=r["child_job_id"] if "child_job_id" in r.keys() else None,
                 integration=r["integration"] if "integration" in r.keys() else None,
                 scope_boost=round(scope_boost, 4),
                 cross_job_shared=cross_job_shared,
@@ -1106,6 +1141,35 @@ class EpisodicStore:
 
         candidates.sort(key=lambda x: x[0], reverse=True)
         return [item for _, item in candidates[:top_k]]
+
+    @staticmethod
+    def _format_macro_scope_tag(
+        res: EpisodicSearchResult,
+        scope: Optional[TaskScope],
+        include_unscoped_caution: bool = False,
+    ) -> str:
+        """Format hierarchical job/sub-job scope label for macro context injection."""
+        if res.cross_job_shared and res.job_id:
+            return f" [Cross-Job Entity Match: {res.job_id}]"
+        if res.job_id and res.child_job_id:
+            if (
+                scope
+                and scope.child_job_id
+                and res.child_job_id.strip().lower() == scope.child_job_id.strip().lower()
+            ):
+                return f" [Sub-Job: {res.child_job_id} | Job: {res.job_id}]"
+            if scope and scope.child_job_id:
+                return f" [Sibling Sub-Job: {res.child_job_id} | Job: {res.job_id}]"
+            return f" [Sub-Job: {res.child_job_id} | Job: {res.job_id}]"
+        if res.job_id:
+            if scope and scope.child_job_id:
+                return f" [Parent Job: {res.job_id}]"
+            return f" [Job: {res.job_id}]"
+        if res.project_name:
+            return f" [Project: {res.project_name}]"
+        if include_unscoped_caution and not res.job_id and scope and scope.job_id:
+            return " [General Environment Caution]"
+        return ""
 
     def retrieve_macro_context(
         self,
@@ -1168,13 +1232,7 @@ class EpisodicStore:
         sections: List[str] = ["<episodic_context>"]
 
         for s in successes:
-            scope_tag = ""
-            if s.cross_job_shared and s.job_id:
-                scope_tag = f" [Cross-Job Entity Match: {s.job_id}]"
-            elif s.job_id:
-                scope_tag = f" [Job: {s.job_id}]"
-            elif s.project_name:
-                scope_tag = f" [Project: {s.project_name}]"
+            scope_tag = self._format_macro_scope_tag(s, scope, include_unscoped_caution=False)
 
             sections.append(f"Past Experience - Golden Path Success (Similarity: {s.similarity:.2f}){scope_tag}:")
             sections.append(f"- Past Task: {s.task_goal}")
@@ -1190,15 +1248,7 @@ class EpisodicStore:
             sections.append("")
 
         for p in filtered_pitfalls:
-            scope_tag = ""
-            if p.cross_job_shared and p.job_id:
-                scope_tag = f" [Cross-Job Entity Match: {p.job_id}]"
-            elif p.job_id:
-                scope_tag = f" [Job: {p.job_id}]"
-            elif p.project_name:
-                scope_tag = f" [Project: {p.project_name}]"
-            elif not p.job_id and scope and scope.job_id:
-                scope_tag = " [General Environment Caution]"
+            scope_tag = self._format_macro_scope_tag(p, scope, include_unscoped_caution=True)
 
             sections.append(f"Past Experience - Cautionary Pitfall (Similarity: {p.similarity:.2f}){scope_tag}:")
             sections.append(f"- Past Task: {p.task_goal}")

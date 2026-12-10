@@ -260,6 +260,8 @@ class RecallStreamInterceptor:
                 attrs.append(f'scope="{scope_val}"')
                 if getattr(result, "job_id", None):
                     attrs.append(f'job_id="{result.job_id}"')
+                if getattr(result, "child_job_id", None):
+                    attrs.append(f'child_job_id="{result.child_job_id}"')
                 if getattr(result, "integration", None):
                     attrs.append(f'integration="{result.integration}"')
                 attrs.append('cross_job="true"')
@@ -270,6 +272,8 @@ class RecallStreamInterceptor:
                     attrs.append(f'scope="{effective_scope.project_name}"')
                 if getattr(result, "job_id", None):
                     attrs.append(f'job_id="{result.job_id}"')
+                if getattr(result, "child_job_id", None):
+                    attrs.append(f'child_job_id="{result.child_job_id}"')
                 if getattr(result, "integration", None):
                     attrs.append(f'integration="{result.integration}"')
 

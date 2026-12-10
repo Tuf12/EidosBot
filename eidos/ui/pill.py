@@ -1413,11 +1413,13 @@ class StatusPill(QWidget):
                 parts.append(f"Integration · {primary['integration_focus']}")
             else:
                 j_name = primary.get("name") or primary.get("job_name", "Job")
+                p_name = primary.get("parent_name")
+                display_name = f"{p_name} › {j_name}" if p_name else j_name
                 j_int = primary.get("integration")
                 if j_int:
-                    parts.append(f"Job · {j_name} · {j_int}")
+                    parts.append(f"Job · {display_name} · {j_int}")
                 else:
-                    parts.append(f"Job · {j_name}")
+                    parts.append(f"Job · {display_name}")
 
         if running and isinstance(running, list):
             for r in running:
@@ -1432,7 +1434,10 @@ class StatusPill(QWidget):
         self.job_scope_label.setText(tag_text)
         tooltip = ""
         if primary and isinstance(primary, dict):
-            tooltip = f"Primary Job: {primary.get('name')}\nID: {primary.get('job_id')}"
+            tooltip = f"Primary Job: {primary.get('name')}"
+            if primary.get("parent_name"):
+                tooltip += f"\nParent Job: {primary.get('parent_name')} ({primary.get('parent_job_id', '')})"
+            tooltip += f"\nID: {primary.get('job_id')}"
             if primary.get("path"):
                 tooltip += f"\nPath: {primary.get('path')}"
         self.job_scope_label.setToolTip(tooltip)

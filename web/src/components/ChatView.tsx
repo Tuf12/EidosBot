@@ -1043,7 +1043,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   : parseEmbeddedThoughts(msg.content, msg.thoughts || []);
                 const isIcBuffering = isBuffering && playingMessageId === msg.id;
                 const isIcActive = Boolean(
-                  playbackActive && playingMessageId === msg.id && (isPlaying || isPaused || isBuffering)
+                  playbackActive && playingMessageId === msg.id && (isPlaying || isBuffering)
                 );
                 const isIcPlaying = isIcActive && !isIcBuffering;
                 const isPromoted = Boolean(promotedIntercomIds[msg.id]);
@@ -1220,7 +1220,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
             const isThisMsgBuffering = isBuffering && playingMessageId === msg.id;
             const isThisMsgActive = Boolean(
-              playbackActive && playingMessageId === msg.id && (isPlaying || isPaused || isBuffering)
+              playbackActive && playingMessageId === msg.id && (isPlaying || isBuffering)
             );
             const isThisMsgPlaying = isThisMsgActive && !isThisMsgBuffering;
             const isErrorMsg = !isUser && (
@@ -1327,7 +1327,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         content={cleanContent}
                         playbackPrefix={msg.id}
                         playingMessageId={playingMessageId}
-                        playbackActive={Boolean(playbackActive && (isPlaying || isPaused || isBuffering))}
+                        playbackActive={Boolean(playbackActive && isPlaying)}
                         isBuffering={isBuffering}
                         onPlayAudio={onPlayAudio}
                         onStopAudio={onStopAudio}
@@ -1533,7 +1533,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         token={token}
         readAloud={{
           playingMessageId,
-          playbackActive: Boolean(playbackActive && (isPlaying || isPaused || isBuffering)),
+          playbackActive: Boolean(playbackActive && isPlaying),
           isBuffering,
           onPlayAudio,
           onStopAudio,

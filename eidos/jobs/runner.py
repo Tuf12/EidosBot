@@ -123,6 +123,24 @@ class BatchJobRunner:
             pass
         return None
 
+    def _find_parent_job_yaml(self, job_dir: Path) -> Optional[Path]:
+        """Walk upward from job_dir toward default_jobs_dir to find the nearest ancestor job.yaml (1-level cap)."""
+        try:
+            resolved_self = job_dir.resolve()
+            curr = resolved_self.parent
+            jobs_root = self.default_jobs_dir.resolve()
+            stop_dir = jobs_root.parent
+            while curr and curr != stop_dir and curr != curr.parent:
+                candidate = curr / "job.yaml"
+                if candidate.is_file() and candidate.parent != resolved_self:
+                    return candidate
+                if curr == jobs_root:
+                    break
+                curr = curr.parent
+        except Exception:
+            pass
+        return None
+
     def _resolve_job_dir(self, target: str) -> Optional[Path]:
         """Resolve a path, folder name, or job ID to a job directory Path containing job.yaml or queue.json."""
         if not target or not isinstance(target, str):
@@ -141,14 +159,24 @@ class BatchJobRunner:
             if (cand / "job.yaml").is_file():
                 return cand.parent
 
-            # Search subdirectories under default_jobs_dir for folder match or job.yaml/queue.json
-            for cand_yaml in self.default_jobs_dir.rglob("job.yaml"):
-                parent_dir = cand_yaml.parent
-                if target == parent_dir.name or target in str(parent_dir):
+            # Search subdirectories under default_jobs_dir for exact folder/job_id match first
+            yaml_dirs = sorted((p.parent for p in self.default_jobs_dir.rglob("job.yaml")), key=lambda p: len(p.parts))
+            for parent_dir in yaml_dirs:
+                if target == parent_dir.name:
+                    return parent_dir
+                try:
+                    with open(parent_dir / "job.yaml", "r", encoding="utf-8") as yf:
+                        ydata = yaml.safe_load(yf)
+                        if isinstance(ydata, dict) and str(ydata.get("job_id") or "") == target:
+                            return parent_dir
+                except Exception:
+                    pass
+            for parent_dir in yaml_dirs:
+                if target in str(parent_dir):
                     return parent_dir
 
-            for cand_q in self.default_jobs_dir.rglob("queue.json"):
-                parent_dir = cand_q.parent
+            q_dirs = sorted((p.parent for p in self.default_jobs_dir.rglob("queue.json")), key=lambda p: len(p.parts))
+            for parent_dir in q_dirs:
                 if target == parent_dir.name or target in str(parent_dir):
                     return parent_dir
 
@@ -292,8 +320,8 @@ class BatchJobRunner:
         return manifest_file
 
     def load_brief(self, job_id_or_path: str) -> Optional[ProjectBrief]:
-        """Load and parse durable ProjectBrief from job.yaml or queue manifest."""
-        manifest_data = self.load_manifest(job_id_or_path)
+        """Load and parse durable ProjectBrief from job.yaml or queue manifest (child-only on disk)."""
+        manifest_data = self.load_manifest(job_id_or_path, merge_parent=False)
         if not manifest_data:
             return None
         try:
@@ -311,14 +339,31 @@ class BatchJobRunner:
         this_is_not: Optional[str] = None,
         output_dir: Optional[str] = None,
         skills: Optional[List[str]] = None,
+        parent_job: Optional[str] = None,
     ) -> ProjectBrief:
         """Create a new project job with a durable brief, notes/, artifacts/, and notes/INDEX.md."""
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         short_id = uuid.uuid4().hex[:4]
         job_id = f"job_{ts}_{short_id}"
 
+        parent_job_id: Optional[str] = None
+        parent_dir: Optional[Path] = None
+        if parent_job and parent_job.strip():
+            parent_dir = self._resolve_job_dir(parent_job.strip())
+            if not parent_dir:
+                raise ValueError(f"Parent job '{parent_job}' could not be resolved.")
+            parent_manifest = self.load_manifest(str(parent_dir), merge_parent=False) or {}
+            parent_job_id = str(parent_manifest.get("job_id") or parent_dir.name)
+
         if output_dir:
             out_path = Path(os.path.abspath(os.path.expanduser(output_dir)))
+        elif parent_dir is not None:
+            if "/" in name:
+                parts = [self._slugify(part) for part in name.split("/") if part.strip()]
+                out_path = parent_dir / Path(*parts)
+            else:
+                slug = self._slugify(name)
+                out_path = parent_dir / "subjobs" / slug
         else:
             if "/" in name:
                 parts = [self._slugify(part) for part in name.split("/") if part.strip()]
@@ -326,6 +371,12 @@ class BatchJobRunner:
             else:
                 slug = self._slugify(name)
                 out_path = self.default_jobs_dir / f"{job_id}_{slug}"
+
+        if parent_job_id is None:
+            detected_parent_yaml = self._find_parent_job_yaml(out_path)
+            if detected_parent_yaml is not None:
+                p_manifest = self.load_manifest(str(detected_parent_yaml.parent), merge_parent=False) or {}
+                parent_job_id = str(p_manifest.get("job_id") or detected_parent_yaml.parent.name)
 
         out_path.mkdir(parents=True, exist_ok=True)
         notes_dir = out_path / "notes"
@@ -338,6 +389,7 @@ class BatchJobRunner:
         brief = ProjectBrief(
             job_id=job_id,
             name=name,
+            parent_job_id=parent_job_id,
             status="active",
             focus="primary",
             identity=JobIdentity(summary=summary, goal=goal, phase="concept"),
@@ -356,10 +408,22 @@ class BatchJobRunner:
         logger.info("Created durable project job '%s' (%s) at %s", name, job_id, out_path)
         return brief
 
-    def list_jobs(self, group: Optional[str] = None, include_archived: bool = False) -> List[Dict[str, Any]]:
-        """List all discovered project jobs and batch queues under default_jobs_dir or group folder."""
+    def list_jobs(
+        self,
+        group: Optional[str] = None,
+        parent_job: Optional[str] = None,
+        include_archived: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """List all discovered project jobs and batch queues under default_jobs_dir, group, or parent_job."""
         search_root = self.default_jobs_dir
-        if group and group.strip():
+        parent_filter_dir: Optional[Path] = None
+        if parent_job and parent_job.strip():
+            resolved_parent = self._resolve_job_dir(parent_job.strip())
+            if not resolved_parent:
+                return []
+            parent_filter_dir = resolved_parent.resolve()
+            search_root = resolved_parent
+        elif group and group.strip():
             cand_group = self.default_jobs_dir / group.strip()
             if cand_group.is_dir():
                 search_root = cand_group
@@ -378,9 +442,13 @@ class BatchJobRunner:
         for item_path in cand_manifests:
             job_dir = item_path.parent
             try:
-                dir_str = str(job_dir.resolve())
+                resolved_dir = job_dir.resolve()
+                dir_str = str(resolved_dir)
             except Exception:
+                resolved_dir = job_dir
                 dir_str = str(job_dir)
+            if parent_filter_dir is not None and resolved_dir == parent_filter_dir:
+                continue
             if dir_str in seen_dirs:
                 continue
             seen_dirs.add(dir_str)
@@ -424,6 +492,9 @@ class BatchJobRunner:
             results.append({
                 "job_id": job_id,
                 "name": job_name,
+                "parent_job_id": manifest.get("parent_job_id"),
+                "parent_job_name": manifest.get("parent_job_name"),
+                "is_subjob": bool(manifest.get("parent_job_id")),
                 "status": status,
                 "is_primary": is_primary,
                 "is_attached": is_attached,
@@ -450,18 +521,52 @@ class BatchJobRunner:
         if not job_dir:
             return {"success": False, "error": f"Job directory for '{job_id_or_path}' could not be resolved."}
 
-        # Resolve document file path safely
+        # Resolve document file path safely (child first unless explicit parent: prefix)
         target_path: Optional[Path] = None
-        clean_rel = relative_path.strip().lstrip("/")
-        cands = [
-            job_dir / clean_rel,
-            job_dir / "notes" / clean_rel,
-            job_dir / "artifacts" / clean_rel,
-        ]
-        for c in cands:
-            if c.is_file():
-                target_path = c.resolve()
-                break
+        base_dir: Path = job_dir.resolve()
+        source: str = "child"
+
+        raw_rel = relative_path.strip()
+        force_parent = False
+        if raw_rel.startswith("parent:"):
+            force_parent = True
+            raw_rel = raw_rel[len("parent:"):].strip()
+        clean_rel = raw_rel.lstrip("/")
+
+        if not force_parent:
+            cands = [
+                job_dir / clean_rel,
+                job_dir / "notes" / clean_rel,
+                job_dir / "artifacts" / clean_rel,
+            ]
+            for c in cands:
+                if c.is_file():
+                    target_path = c.resolve()
+                    base_dir = job_dir.resolve()
+                    source = "child"
+                    break
+
+        if not target_path:
+            manifest = self.load_manifest(str(job_dir)) or {}
+            parent_dir_str = manifest.get("parent_job_dir")
+            if parent_dir_str:
+                parent_dir = Path(parent_dir_str)
+                p_cands = [
+                    parent_dir / clean_rel,
+                    parent_dir / "notes" / clean_rel,
+                    parent_dir / "artifacts" / clean_rel,
+                ]
+                for c in p_cands:
+                    if c.is_file():
+                        target_path = c.resolve()
+                        base_dir = parent_dir.resolve()
+                        source = "parent"
+                        break
+            elif force_parent:
+                return {
+                    "success": False,
+                    "error": f"Job '{job_dir.name}' has no parent job for '{relative_path}'.",
+                }
 
         if not target_path or not target_path.is_file():
             return {
@@ -505,7 +610,8 @@ class BatchJobRunner:
                 return {
                     "success": True,
                     "path": str(target_path),
-                    "relative_path": str(target_path.relative_to(job_dir)),
+                    "relative_path": str(target_path.relative_to(base_dir)),
+                    "source": source,
                     "heading": heading,
                     "content": extracted_content[:max_chars],
                     "truncated": len(extracted_content) > max_chars,
@@ -521,7 +627,8 @@ class BatchJobRunner:
         return {
             "success": True,
             "path": str(target_path),
-            "relative_path": str(target_path.relative_to(job_dir)),
+            "relative_path": str(target_path.relative_to(base_dir)),
+            "source": source,
             "content": content[:max_chars],
             "truncated": truncated,
         }
@@ -643,8 +750,41 @@ class BatchJobRunner:
             "manifest_file": str(Path(brief.directories.job_dir) / "job.yaml"),
         }
 
-    def load_manifest(self, job_id_or_path: str) -> Optional[Dict[str, Any]]:
-        """Load lean manifest dict from job.yaml or queue, inheriting from group.yaml if present."""
+    @staticmethod
+    def _merge_named_refs(parent_items: List[Any], child_items: List[Any]) -> List[Dict[str, Any]]:
+        """Merge skill/integration reference lists, deduplicating by name with child use_when winning."""
+        merged: List[Dict[str, Any]] = []
+        by_name: Dict[str, int] = {}
+
+        def _norm(item: Any) -> Optional[Dict[str, Any]]:
+            if isinstance(item, dict) and item.get("name"):
+                return dict(item)
+            if isinstance(item, str) and item.strip():
+                return {"name": item.strip()}
+            return None
+
+        for item in parent_items or []:
+            norm = _norm(item)
+            if norm and norm["name"] not in by_name:
+                by_name[norm["name"]] = len(merged)
+                merged.append(norm)
+
+        for item in child_items or []:
+            norm = _norm(item)
+            if not norm:
+                continue
+            name = norm["name"]
+            if name in by_name:
+                if norm.get("use_when"):
+                    merged[by_name[name]]["use_when"] = norm["use_when"]
+            else:
+                by_name[name] = len(merged)
+                merged.append(norm)
+
+        return merged
+
+    def load_manifest(self, job_id_or_path: str, merge_parent: bool = True) -> Optional[Dict[str, Any]]:
+        """Load lean manifest dict from job.yaml or queue, inheriting from group.yaml and 1-level parent job."""
         job_dir = self._resolve_job_dir(job_id_or_path)
         if not job_dir:
             q_path = self._resolve_queue_file(job_id_or_path)
@@ -709,6 +849,69 @@ class BatchJobRunner:
             dirs.setdefault("artifacts_dir", str(job_dir / "artifacts"))
         if (job_dir / "queue.json").is_file():
             dirs.setdefault("queue_file", str(job_dir / "queue.json"))
+
+        if merge_parent:
+            parent_dir: Optional[Path] = None
+            parent_yaml = self._find_parent_job_yaml(job_dir)
+            if parent_yaml is not None:
+                parent_dir = parent_yaml.parent
+            elif manifest_data.get("parent_job_id"):
+                resolved_p = self._resolve_job_dir(str(manifest_data["parent_job_id"]))
+                if resolved_p and resolved_p.resolve() != job_dir.resolve():
+                    parent_dir = resolved_p
+
+            if parent_dir is not None:
+                parent_manifest = self.load_manifest(str(parent_dir), merge_parent=False)
+                if parent_manifest:
+                    manifest_data["parent_job_id"] = parent_manifest.get("job_id") or manifest_data.get("parent_job_id")
+                    manifest_data["parent_job_name"] = (
+                        parent_manifest.get("name") or parent_manifest.get("job_name") or parent_dir.name
+                    )
+                    manifest_data["parent_job_dir"] = str(parent_dir)
+                    manifest_data["parent_identity"] = parent_manifest.get("identity") or {}
+                    manifest_data["parent_boundary"] = parent_manifest.get("boundary") or {}
+                    manifest_data["parent_decisions"] = parent_manifest.get("decisions") or []
+
+                    # Ordered deduplicated union of constraints
+                    p_constraints = parent_manifest.get("constraints") or []
+                    c_constraints = manifest_data.get("constraints") or []
+                    seen_c = set()
+                    merged_constraints: List[str] = []
+                    for c in list(p_constraints) + list(c_constraints):
+                        if c not in seen_c:
+                            seen_c.add(c)
+                            merged_constraints.append(c)
+                    manifest_data["constraints"] = merged_constraints
+
+                    # Deduplicated merge of skills (child use_when wins; fallback skill_name/skill if child had none)
+                    p_skills = list(parent_manifest.get("skills") or [])
+                    if not p_skills and parent_manifest.get("skill_name"):
+                        p_skills = [{"name": str(parent_manifest["skill_name"])}]
+                    c_skills = list(manifest_data.get("skills") or [])
+                    if not c_skills and manifest_data.get("skill_name"):
+                        c_skills = [{"name": str(manifest_data["skill_name"])}]
+                    merged_skills = self._merge_named_refs(p_skills, c_skills)
+                    manifest_data["skills"] = merged_skills
+                    if merged_skills and not manifest_data.get("skill_name"):
+                        manifest_data["skill_name"] = merged_skills[0]["name"]
+                        manifest_data["skill"] = {"name": merged_skills[0]["name"]}
+
+                    # Deduplicated merge of integrations (child use_when wins)
+                    manifest_data["integrations"] = self._merge_named_refs(
+                        parent_manifest.get("integrations") or [],
+                        manifest_data.get("integrations") or [],
+                    )
+
+                    # Documents with source="parent" | "child"
+                    p_docs = [
+                        {**(d if isinstance(d, dict) else {"path": str(d)}), "source": "parent"}
+                        for d in (parent_manifest.get("documents") or [])
+                    ]
+                    c_docs = [
+                        {**(d if isinstance(d, dict) else {"path": str(d)}), "source": "child"}
+                        for d in (manifest_data.get("documents") or [])
+                    ]
+                    manifest_data["documents"] = p_docs + c_docs
 
         return manifest_data
 
@@ -1005,6 +1208,11 @@ class BatchJobRunner:
             "constraints": manifest.get("constraints"),
             "open_questions": manifest.get("open_questions"),
             "skills": manifest.get("skills"),
+            "parent_job_id": manifest.get("parent_job_id"),
+            "parent_job_name": manifest.get("parent_job_name"),
+            "parent_identity": manifest.get("parent_identity"),
+            "parent_boundary": manifest.get("parent_boundary"),
+            "parent_decisions": manifest.get("parent_decisions"),
             "manifest": manifest,
         }
 

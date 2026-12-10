@@ -112,6 +112,8 @@ export interface InboundWSEvent {
 export interface PrimaryJobInfo {
   job_id: string;
   name: string;
+  parent_job_id?: string;
+  parent_name?: string;
   phase?: string;
   status?: string;
   path?: string;

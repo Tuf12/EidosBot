@@ -293,7 +293,7 @@ class LiveTtsHub:
         self._purge_expired()
         with self._lock:
             session = self._sessions.get(session_id)
-            if session is None:
+            if session is None or session.cancelled or session.error is not None:
                 session = LiveTtsSession(session_id)
                 self._sessions[session_id] = session
             return session
@@ -301,6 +301,10 @@ class LiveTtsHub:
     def get(self, session_id: str) -> Optional[LiveTtsSession]:
         with self._lock:
             return self._sessions.get(session_id)
+
+    def remove(self, session_id: str) -> Optional[LiveTtsSession]:
+        with self._lock:
+            return self._sessions.pop(session_id, None)
 
     def ensure_started(self, session: LiveTtsSession, synthesize_stream: SynthStream) -> None:
         with session._start_lock:

@@ -101,6 +101,28 @@ class SkillJobProcessor:
         boundary = context.get("boundary") or {}
 
         brief_lines: List[str] = []
+
+        # Parent job framing when executing a sub-job
+        parent_name = context.get("parent_job_name") or context.get("parent_job_id")
+        parent_id_block = context.get("parent_identity") or {}
+        parent_boundary = context.get("parent_boundary") or {}
+        parent_decisions = context.get("parent_decisions") or []
+        if parent_name or parent_id_block or parent_boundary or parent_decisions:
+            if parent_name:
+                brief_lines.append(f"Parent Job: {parent_name}")
+            if isinstance(parent_id_block, dict) and parent_id_block.get("summary"):
+                brief_lines.append(f"Parent Summary: {parent_id_block['summary']}")
+            if isinstance(parent_boundary, dict):
+                if parent_boundary.get("this_is"):
+                    brief_lines.append(f"Parent Boundary (This is): {parent_boundary['this_is']}")
+                if parent_boundary.get("this_is_not"):
+                    brief_lines.append(f"Parent Boundary (This is not): {parent_boundary['this_is_not']}")
+            if isinstance(parent_decisions, list) and parent_decisions:
+                brief_lines.append("Parent Decisions in force:")
+                for pd in parent_decisions[-3:]:
+                    pd_text = pd.get("text") if isinstance(pd, dict) else str(pd)
+                    brief_lines.append(f"  • {pd_text}")
+
         summary = identity.get("summary")
         goal = identity.get("goal")
         phase = identity.get("phase")

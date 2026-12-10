@@ -151,7 +151,8 @@ class TaskScope(BaseModel):
     active_skill: Optional[str] = None  # e.g., "browser-automation", "desktop-gui"
     window_class: Optional[str] = None  # e.g., "Code", "Google-chrome"
     window_title: Optional[str] = None  # e.g., "main.py - EidosBot"
-    job_id: Optional[str] = None  # Primary project job id (e.g., "notes-app")
+    job_id: Optional[str] = None  # Primary project job id (or parent job id when in a sub-job)
+    child_job_id: Optional[str] = None  # Active sub-job id when working inside a sub-job
     integration: Optional[str] = None  # Outside app integration (e.g., "gmail", "optimalx")
 
 
@@ -177,6 +178,7 @@ class EpisodeMetadata(BaseModel):
     window_class: Optional[str] = None
     window_title: Optional[str] = None
     job_id: Optional[str] = None
+    child_job_id: Optional[str] = None
     integration: Optional[str] = None
 
 
@@ -225,6 +227,7 @@ class EpisodicSearchResult(BaseModel):
     active_skill: Optional[str] = None
     window_class: Optional[str] = None
     job_id: Optional[str] = None
+    child_job_id: Optional[str] = None
     integration: Optional[str] = None
     scope_boost: float = 0.0
     cross_job_shared: bool = False

@@ -195,7 +195,11 @@ class ToolRegistry:
                         },
                         "output_dir": {
                             "type": "string",
-                            "description": "Optional custom directory path. If omitted, creates under ~/EidosWorkspace/jobs/<slug>.",
+                            "description": "Optional custom directory path. If omitted, creates under ~/EidosWorkspace/jobs/<slug> (or under parent_job/subjobs/<slug> when parent_job is set).",
+                        },
+                        "parent_job": {
+                            "type": "string",
+                            "description": "Optional parent job ID, name, or path to create this as a sub-job inheriting the parent's rules, skills, and canon docs.",
                         },
                     },
                     "required": ["name"],
@@ -236,6 +240,10 @@ class ToolRegistry:
                             "type": "string",
                             "description": "Optional subfolder group name to filter by (e.g. 'Teaching', 'Inventions').",
                         },
+                        "parent_job": {
+                            "type": "string",
+                            "description": "Optional parent job ID, name, or path to list only its sub-jobs.",
+                        },
                         "include_archived": {
                             "type": "boolean",
                             "description": "Whether to include archived jobs (default: false).",
@@ -258,6 +266,10 @@ class ToolRegistry:
                         "job_id": {
                             "type": "string",
                             "description": "Target job ID. Defaults to the currently focused primary job.",
+                        },
+                        "target_parent": {
+                            "type": "boolean",
+                            "description": "Set true to update the parent job brief instead of the focused sub-job.",
                         },
                         "summary": {
                             "type": "string",
@@ -336,7 +348,7 @@ class ToolRegistry:
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "Path relative to the job directory (e.g. 'notes/concept.md', 'notes/INDEX.md', 'notes/decisions.md').",
+                            "description": "Path relative to the job directory (e.g. 'notes/concept.md', 'notes/INDEX.md', 'notes/decisions.md'). Prefix with 'parent:' (e.g. 'parent:notes/canon.md') to explicitly read from the parent job.",
                         },
                         "heading": {
                             "type": "string",

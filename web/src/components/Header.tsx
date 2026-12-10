@@ -137,15 +137,20 @@ export const Header: React.FC<HeaderProps> = ({
               {jobFocus?.primary && (
                 <div
                   className="flex items-center gap-1 bg-[#8be9fd]/15 border border-[#8be9fd]/40 text-[#8be9fd] px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-semibold shrink-0"
-                  title={
-                    jobFocus.primary.path
-                      ? `Primary Job: ${jobFocus.primary.name}\nID: ${jobFocus.primary.job_id}\nPath: ${jobFocus.primary.path}`
-                      : `Primary Job: ${jobFocus.primary.name}`
-                  }
+                  title={[
+                    `Primary Job: ${jobFocus.primary.name}`,
+                    jobFocus.primary.parent_name
+                      ? `Parent Job: ${jobFocus.primary.parent_name} (${jobFocus.primary.parent_job_id || ''})`
+                      : null,
+                    `ID: ${jobFocus.primary.job_id}`,
+                    jobFocus.primary.path ? `Path: ${jobFocus.primary.path}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join('\n')}
                 >
                   <Briefcase className="w-3 h-3 text-[#8be9fd]" />
-                  <span className="truncate max-w-[130px] sm:max-w-[180px]">
-                    Job · {jobFocus.primary.name}
+                  <span className="truncate max-w-[160px] sm:max-w-[240px]">
+                    Job · {jobFocus.primary.parent_name ? `${jobFocus.primary.parent_name} › ${jobFocus.primary.name}` : jobFocus.primary.name}
                     {jobFocus.integrations && jobFocus.integrations.length > 0 ? ` · ${jobFocus.integrations[0].name}` : ''}
                   </span>
                 </div>

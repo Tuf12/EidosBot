@@ -1300,91 +1300,6 @@ class RemoteGatewayServer:
         except Exception as e:
             return web.json_response({"ok": False, "error": str(e)}, status=500)
 
-    async def _handle_tts(self, request: web.Request) -> web.Response:
-        """Synthesize text into a WAV stream using Kokoro-82M (Approach A)."""
-        if not self._verify_auth(request):
-            return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
-
-        text = ""
-        voice = None
-        speed = None
-
-        if request.method == "GET":
-            text = request.query.get("text", "").strip()
-            voice = request.query.get("voice")
-            speed_val = request.query.get("speed")
-            if speed_val:
-                try:
-                    speed = float(speed_val)
-                except ValueError:
-                    pass
-        elif request.method == "POST":
-            try:
-                data = await request.json()
-                text = str(data.get("text", "")).strip()
-                voice = data.get("voice")
-                if "speed" in data and data["speed"] is not None:
-                    speed = float(data["speed"])
-            except Exception:
-                return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
-
-        if not text:
-            return web.json_response({"ok": False, "error": "Missing or empty 'text' parameter"}, status=400)
-
-        voice_mgr = getattr(self.agent_loop, "voice", None)
-        tts = self._get_tts_provider()
-        if not tts:
-            return web.json_response({"ok": False, "error": "TTS provider is not available on host"}, status=503)
-
-        loop = asyncio.get_running_loop()
-        wav_path = None
-        try:
-            wav_path = await loop.run_in_executor(
-                None, lambda: tts.synthesize(text, voice=voice, speed=speed)
-            )
-            with open(wav_path, "rb") as f:
-                audio_bytes = f.read()
-        except ValueError as ve:
-            return web.json_response({"ok": False, "error": str(ve)}, status=400)
-        except Exception as exc:
-            logger.error("TTS synthesis error: %s", exc)
-            return web.json_response({"ok": False, "error": f"Synthesis failed: {exc}"}, status=500)
-        finally:
-            if wav_path and os.path.exists(wav_path):
-                try:
-                    os.remove(wav_path)
-                except Exception:
-                    pass
-
-        return web.Response(
-            body=audio_bytes,
-            content_type="audio/wav",
-            headers={
-                "Content-Disposition": 'inline; filename="speech.wav"',
-                "Cache-Control": "no-cache",
-            },
-        )
-
-    async def _handle_tts_split(self, request: web.Request) -> web.Response:
-        """Split text into progressive TTS playback chunks using OptimalX chunker."""
-        if not self._verify_auth(request):
-            return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
-
-        text = ""
-        if request.method == "GET":
-            text = request.query.get("text", "").strip()
-        elif request.method == "POST":
-            try:
-                data = await request.json()
-                text = str(data.get("text", "")).strip()
-            except Exception:
-                return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
-
-        from eidos.voice.chunker import split_for_tts_playback, text_for_speech
-        cleaned = text_for_speech(text)
-        pieces = split_for_tts_playback(cleaned)
-        return web.json_response({"ok": True, "chunks": pieces, "total": len(pieces)})
-
     def _get_tts_provider(self):
         voice_mgr = getattr(self.agent_loop, "voice", None)
         if not voice_mgr:
@@ -1561,7 +1476,7 @@ class RemoteGatewayServer:
         if not self._verify_auth(request):
             return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
         session_id = request.match_info.get("session_id", "")
-        session = self.live_tts.get(session_id) if valid_session_id(session_id) else None
+        session = self.live_tts.remove(session_id) if valid_session_id(session_id) else None
         if session is not None:
             session.cancel()
         return web.json_response({"ok": True})
@@ -2456,6 +2371,11 @@ class RemoteGatewayServer:
                 "status": str(active_job.get("status") or "active"),
                 "path": str(dirs.get("job_dir") or dirs.get("output_dir") or ""),
             }
+            if active_job.get("parent_job_id"):
+                primary_info["parent_job_id"] = str(active_job.get("parent_job_id"))
+                primary_info["parent_name"] = str(
+                    active_job.get("parent_job_name") or active_job.get("parent_job_id")
+                )
 
         integrations: List[Dict[str, Any]] = []
         if active_job and isinstance(active_job, dict):
@@ -3004,10 +2924,6 @@ class RemoteGatewayServer:
             self._app.router.add_post("/api/files", self._handle_upload_files)
             self._app.router.add_get("/api/files/{file_id}", self._handle_get_file)
             self._app.router.add_post("/api/speak", self._handle_speak)
-            self._app.router.add_get("/api/tts", self._handle_tts)
-            self._app.router.add_post("/api/tts", self._handle_tts)
-            self._app.router.add_get("/api/tts/split", self._handle_tts_split)
-            self._app.router.add_post("/api/tts/split", self._handle_tts_split)
             self._app.router.add_post("/api/tts/live/{session_id}", self._handle_tts_live_post)
             self._app.router.add_get("/api/tts/live/{session_id}/meta", self._handle_tts_live_meta)
             self._app.router.add_get("/api/tts/live/{session_id}/file", self._handle_tts_live_file)

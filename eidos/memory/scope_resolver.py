@@ -147,11 +147,21 @@ class ScopeResolver:
 
         # Active job and integration extraction
         job_id: Optional[str] = None
+        child_job_id: Optional[str] = None
         integration: Optional[str] = None
         if isinstance(active_job, dict):
             raw_job_id = active_job.get("job_id") or active_job.get("id")
+            own_job_id: Optional[str] = None
             if raw_job_id and isinstance(raw_job_id, str) and raw_job_id.strip():
-                job_id = raw_job_id.strip()
+                own_job_id = raw_job_id.strip()
+
+            raw_parent_id = active_job.get("parent_job_id")
+            if raw_parent_id and isinstance(raw_parent_id, str) and raw_parent_id.strip():
+                job_id = raw_parent_id.strip()
+                child_job_id = own_job_id
+            else:
+                job_id = own_job_id
+                child_job_id = None
 
             raw_integration = active_job.get("integration") or active_job.get("app")
             if isinstance(raw_integration, list) and raw_integration:
@@ -175,5 +185,6 @@ class ScopeResolver:
             window_class=window_class,
             window_title=window_title,
             job_id=job_id,
+            child_job_id=child_job_id,
             integration=integration,
         )

@@ -226,6 +226,7 @@ class JobDocument(BaseModel):
     role: Optional[str] = None
     summary: Optional[str] = None
     read_when: Optional[str] = None
+    source: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -267,6 +268,7 @@ class ProjectBrief(BaseModel):
 
     job_id: str
     name: str
+    parent_job_id: Optional[str] = None
     title: Optional[str] = None
     status: str = "active"
     focus: str = "primary"
@@ -306,9 +308,11 @@ class ProjectBrief(BaseModel):
             "skills": [s.model_dump(exclude_none=True) for s in self.skills],
             "integrations": [i.model_dump(exclude_none=True) for i in self.integrations],
             "components": dict(self.components),
-            "documents": [doc.model_dump(exclude_none=True) for doc in self.documents],
+            "documents": [doc.model_dump(exclude_none=True, exclude={"source"}) for doc in self.documents],
             "directories": self.directories.model_dump(exclude_none=True),
         }
+        if self.parent_job_id:
+            res["parent_job_id"] = self.parent_job_id
         if self.title:
             res["title"] = self.title
         # Backward compatibility for skill/skill_name
@@ -399,6 +403,7 @@ class ProjectBrief(BaseModel):
         return cls(
             job_id=job_id,
             name=name,
+            parent_job_id=d.get("parent_job_id"),
             title=d.get("title"),
             status=d.get("status", "active"),
             focus=d.get("focus", "primary"),

@@ -792,6 +792,12 @@ class UIController(QObject):
                     "job_id": agent_loop.active_job.get("job_id", ""),
                     "path": agent_loop.active_job.get("directories", {}).get("job_dir"),
                 }
+                if agent_loop.active_job.get("parent_job_id"):
+                    primary["parent_job_id"] = agent_loop.active_job.get("parent_job_id")
+                    primary["parent_name"] = (
+                        agent_loop.active_job.get("parent_job_name")
+                        or agent_loop.active_job.get("parent_job_id")
+                    )
                 mcp_cfg = getattr(agent_loop, "mcp_config", None)
                 ints = mcp_cfg.resolve_job_integrations(agent_loop.active_job) if mcp_cfg else []
                 if ints:

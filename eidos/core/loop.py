@@ -1280,6 +1280,7 @@ class AgentLoop:
                     rec.metadata.window_class = scope.window_class
                     rec.metadata.window_title = scope.window_title
                     rec.metadata.job_id = scope.job_id
+                    rec.metadata.child_job_id = scope.child_job_id
                     rec.metadata.integration = scope.integration
                     try:
                         self.trajectory_logger.update_episode(rec)
@@ -1370,15 +1371,41 @@ class AgentLoop:
             notes_dir = dirs.get("notes_dir") or (str(Path(job_dir) / "notes") if job_dir else "")
             artifacts_dir = dirs.get("artifacts_dir") or dirs.get("portfolios_dir", "")
 
+            parent_job_id = self.active_job.get("parent_job_id")
+            parent_job_name = self.active_job.get("parent_job_name") or parent_job_id
+            header_label = "PRIMARY SUB-JOB" if parent_job_id else "PRIMARY JOB"
+
             prompt += f"""
 
 ---
-PRIMARY JOB: {job_name} ({job_id})
-- Status: {status}
+{header_label}: {job_name} ({job_id})
+"""
+            if parent_job_id:
+                prompt += f"- Parent Job: {parent_job_name} ({parent_job_id})\n"
+            prompt += f"""- Status: {status}
 - Working Directory: {job_dir}
 - Notes Directory: {notes_dir}
 - Artifacts Directory: {artifacts_dir}
 """
+            if parent_job_id:
+                p_id = self.active_job.get("parent_identity") or {}
+                if isinstance(p_id, dict):
+                    if p_id.get("summary"):
+                        prompt += f"Parent Summary: {p_id['summary']}\n"
+                    if p_id.get("goal"):
+                        prompt += f"Parent Goal: {p_id['goal']}\n"
+                p_bound = self.active_job.get("parent_boundary") or {}
+                if isinstance(p_bound, dict):
+                    if p_bound.get("this_is"):
+                        prompt += f"Parent Boundary (This is): {p_bound['this_is']}\n"
+                    if p_bound.get("this_is_not"):
+                        prompt += f"Parent Boundary (This is not): {p_bound['this_is_not']}\n"
+                p_decs = self.active_job.get("parent_decisions") or []
+                if isinstance(p_decs, list) and p_decs:
+                    prompt += "Parent Decisions in force:\n"
+                    for d in p_decs[-3:]:
+                        d_text = d.get("text") if isinstance(d, dict) else str(d)
+                        prompt += f"- {d_text}\n"
             # Inject project brief details from job.yaml (PROJECT_JOBS.md)
             identity = self.active_job.get("identity")
             if isinstance(identity, dict):
@@ -1443,13 +1470,31 @@ PRIMARY JOB: {job_name} ({job_id})
 
             docs = self.active_job.get("documents")
             if isinstance(docs, list) and docs:
-                prompt += "Documents (read only when the step matches):\n"
-                for doc in docs[:6]:
-                    if isinstance(doc, dict):
-                        dp = doc.get("path", "")
-                        dsumm = doc.get("summary", "")
-                        drw = doc.get("read_when", "")
-                        prompt += f"- {dp} ({dsumm}) [Read when: {drw}]\n"
+                if parent_job_id:
+                    parent_docs = [d for d in docs if isinstance(d, dict) and d.get("source") == "parent"]
+                    child_docs = [d for d in docs if isinstance(d, dict) and d.get("source") != "parent"]
+                    if parent_docs:
+                        prompt += "Parent Documents (shared canon — prefix with 'parent:' or use filename if unique):\n"
+                        for doc in parent_docs[:4]:
+                            dp = doc.get("path", "")
+                            dsumm = doc.get("summary", "")
+                            drw = doc.get("read_when", "")
+                            prompt += f"- parent:{dp} ({dsumm}) [Read when: {drw}]\n"
+                    if child_docs:
+                        prompt += "Sub-Job Documents (read only when the step matches):\n"
+                        for doc in child_docs[:6]:
+                            dp = doc.get("path", "")
+                            dsumm = doc.get("summary", "")
+                            drw = doc.get("read_when", "")
+                            prompt += f"- {dp} ({dsumm}) [Read when: {drw}]\n"
+                else:
+                    prompt += "Documents (read only when the step matches):\n"
+                    for doc in docs[:6]:
+                        if isinstance(doc, dict):
+                            dp = doc.get("path", "")
+                            dsumm = doc.get("summary", "")
+                            drw = doc.get("read_when", "")
+                            prompt += f"- {dp} ({dsumm}) [Read when: {drw}]\n"
 
             # Attached jobs status lines
             try:
@@ -3206,9 +3251,10 @@ PRIMARY JOB: {job_name} ({job_id})
             this_is_not = args.get("this_is_not")
             skills = args.get("skills")
             output_dir = args.get("output_dir")
+            parent_job = args.get("parent_job")
 
             allowed, reason = self.gatekeeper.evaluate(
-                "create_job", {"name": project_name, "output_dir": output_dir}
+                "create_job", {"name": project_name, "output_dir": output_dir, "parent_job": parent_job}
             )
             if not allowed:
                 return {"success": False, "error": f"Denied by safety policy: {reason}"}, False
@@ -3222,14 +3268,19 @@ PRIMARY JOB: {job_name} ({job_id})
                     this_is_not=this_is_not,
                     skills=skills if isinstance(skills, list) else None,
                     output_dir=output_dir,
+                    parent_job=parent_job,
                 )
-                self.active_job = brief.to_dict()
+                merged_manifest = self.jobs.load_manifest(brief.job_id)
+                self.active_job = merged_manifest if merged_manifest else brief.to_dict()
                 self.active_integration_focus = None
                 self.jobs.focus_manager.set_primary(brief.job_id)
 
                 activated_skill = None
-                if brief.skills:
-                    first_sk = brief.skills[0].name
+                first_sk = brief.skills[0].name if brief.skills else self.active_job.get("skill_name")
+                if not first_sk and isinstance(self.active_job.get("skills"), list) and self.active_job["skills"]:
+                    s0 = self.active_job["skills"][0]
+                    first_sk = s0.get("name") if isinstance(s0, dict) else str(s0)
+                if first_sk:
                     sk_res = self.skills.load_skill(first_sk)
                     if sk_res:
                         self.active_skill = sk_res
@@ -3238,7 +3289,7 @@ PRIMARY JOB: {job_name} ({job_id})
                 logger.info("Created and focused project job '%s' (%s)", brief.name, brief.job_id)
                 self._persist_scope_on_conversation(self.active_conversation_id)
                 self._emit("on_job_focus")
-                return {
+                resp = {
                     "success": True,
                     "job_id": brief.job_id,
                     "name": brief.name,
@@ -3250,7 +3301,10 @@ PRIMARY JOB: {job_name} ({job_id})
                     "manifest_file": brief.directories.manifest_file,
                     "activated_skill": activated_skill,
                     "message": f"Project job '{brief.name}' ({brief.job_id}) created and set as primary focus.",
-                }, False
+                }
+                if self.active_job.get("parent_job_id"):
+                    resp["parent_job_id"] = self.active_job.get("parent_job_id")
+                return resp, False
             except Exception as e:
                 logger.error("Failed to create project job: %s", e)
                 return {"success": False, "error": str(e)}, False
@@ -3307,12 +3361,15 @@ PRIMARY JOB: {job_name} ({job_id})
 
         if name == "list_jobs":
             group = args.get("group")
+            parent_job = args.get("parent_job")
             include_archived = bool(args.get("include_archived", False))
-            allowed, reason = self.gatekeeper.evaluate("list_jobs", {"group": group})
+            allowed, reason = self.gatekeeper.evaluate("list_jobs", {"group": group, "parent_job": parent_job})
             if not allowed:
                 return {"success": False, "error": f"Denied by safety policy: {reason}"}, False
 
-            jobs_list = self.jobs.list_jobs(group=group, include_archived=include_archived)
+            jobs_list = self.jobs.list_jobs(
+                group=group, parent_job=parent_job, include_archived=include_archived
+            )
             primary_id = self.jobs.focus_manager.get_primary()
             return {
                 "success": True,
@@ -3322,9 +3379,19 @@ PRIMARY JOB: {job_name} ({job_id})
             }, False
 
         if name == "update_job_brief":
-            target = args.get("job_id") or (self.active_job.get("job_id") if self.active_job else None)
-            if not target and self.active_job:
-                target = self.active_job.get("directories", {}).get("job_dir")
+            target_parent = bool(args.get("target_parent", False))
+            if target_parent:
+                parent_id = self.active_job.get("parent_job_id") if self.active_job else None
+                if not parent_id:
+                    return {
+                        "success": False,
+                        "error": "target_parent=true requires an active sub-job with a parent job.",
+                    }, False
+                target = parent_id
+            else:
+                target = args.get("job_id") or (self.active_job.get("job_id") if self.active_job else None)
+                if not target and self.active_job:
+                    target = self.active_job.get("directories", {}).get("job_dir")
             if not target:
                 return {"success": False, "error": "No target job specified and no active primary job is focused."}, False
 
@@ -3347,12 +3414,18 @@ PRIMARY JOB: {job_name} ({job_id})
                 add_skill=args.get("add_skill"),
                 add_document=args.get("add_document"),
             )
-            # If target is active job, reload active_job manifest in memory
+            # If target is active job or its parent, reload active_job manifest in memory
             if self.active_job:
                 curr_id = self.active_job.get("job_id")
                 curr_dir = self.active_job.get("directories", {}).get("job_dir")
+                parent_id = self.active_job.get("parent_job_id")
+                parent_dir = self.active_job.get("parent_job_dir")
                 if target in (curr_id, curr_dir):
                     updated_manifest = self.jobs.load_manifest(target)
+                    if updated_manifest:
+                        self.active_job = updated_manifest
+                elif target in (parent_id, parent_dir) and curr_id:
+                    updated_manifest = self.jobs.load_manifest(curr_id)
                     if updated_manifest:
                         self.active_job = updated_manifest
             self._emit("on_job_focus")
