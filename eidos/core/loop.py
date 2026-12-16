@@ -551,12 +551,25 @@ class AgentLoop:
         return self.has_running_task()
 
     def running_conversation_ids(self) -> List[str]:
-        return [run.conversation_id for run in self._live_runs() if run.conversation_id]
+        """Conversation ids with work the UI should treat as in-flight.
+
+        A user stop sets ``run.stop`` immediately; the worker thread may take
+        a while to unwind. Exclude those runs so Stop Worker and busy state
+        clear as soon as cancel is acknowledged.
+        """
+        return [
+            run.conversation_id
+            for run in self._live_runs()
+            if run.conversation_id and not run.stop.is_set()
+        ]
 
     def conversation_is_running(self, conversation_id: Optional[str]) -> bool:
         if not conversation_id:
             return False
-        return any(run.conversation_id == conversation_id for run in self._live_runs())
+        return any(
+            run.conversation_id == conversation_id and not run.stop.is_set()
+            for run in self._live_runs()
+        )
 
     def parallel_actions_allowed(self) -> bool:
         """Cloud API mode may overlap prompts, speech, and dictation."""
