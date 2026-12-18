@@ -13,6 +13,24 @@ class ToolCall:
 
 
 @dataclass
+class ImageResult:
+    """One generated image returned by a media model."""
+    data: bytes
+    model: str = ""
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class VideoResult:
+    """A generated video downloaded to a local path."""
+    path: str
+    video_id: str = ""
+    model: str = ""
+    seconds: int = 0
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class ModelResponse:
     """Standardized response from an LLM."""
     content: str = ""
@@ -44,4 +62,23 @@ class BaseModelClient:
         system_prompt: Optional[str] = None,
         model_override: Optional[str] = None
     ) -> ModelResponse:
+        raise NotImplementedError
+
+    def generate_image(
+        self,
+        prompt: str,
+        n: int = 1,
+        model_override: Optional[str] = None,
+    ) -> List[ImageResult]:
+        raise NotImplementedError
+
+    def generate_video(
+        self,
+        prompt: str,
+        output_path: str,
+        duration: Optional[int] = None,
+        ratio: Optional[str] = None,
+        model_override: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
+    ) -> VideoResult:
         raise NotImplementedError

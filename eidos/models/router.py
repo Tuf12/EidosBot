@@ -4,7 +4,7 @@ from enum import Enum
 import logging
 from typing import Any, Dict, List, Literal, Optional
 
-from eidos.models.base import BaseModelClient, ModelResponse
+from eidos.models.base import BaseModelClient, ImageResult, ModelResponse, VideoResult
 from eidos.models.chutes_client import ChutesClient
 from eidos.models.compute_policy import ComputePolicy
 from eidos.models.meta_client import MetaClient
@@ -68,6 +68,59 @@ class ModelRouter(BaseModelClient):
             return False
         client, _name = self._configured_cloud()
         return client is not None
+
+    def _media_client(self):
+        """Meta client for image/video generation, when its key is set."""
+        if self.meta is not None and getattr(self.meta, "is_configured", False):
+            return self.meta
+        return None
+
+    def supports_media_generation(self) -> bool:
+        return self._media_client() is not None
+
+    def generate_image(
+        self,
+        prompt: str,
+        n: int = 1,
+        model_override: Optional[str] = None,
+    ) -> List[ImageResult]:
+        """Generate images via Muse Image on the Meta Model API."""
+        client = self._media_client()
+        if client is None:
+            raise RuntimeError(
+                "Image generation needs the Meta Model API key "
+                "(models.meta.api_key in config.yaml or MODEL_API_KEY). "
+                "Muse Image is not available on the local or Chutes providers."
+            )
+        self.last_provider_used = "meta"
+        return client.generate_image(prompt=prompt, n=n, model_override=model_override)
+
+    def generate_video(
+        self,
+        prompt: str,
+        output_path: str,
+        duration: Optional[int] = None,
+        ratio: Optional[str] = None,
+        model_override: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
+    ) -> VideoResult:
+        """Generate a video via Muse Video on the Meta Model API."""
+        client = self._media_client()
+        if client is None:
+            raise RuntimeError(
+                "Video generation needs the Meta Model API key "
+                "(models.meta.api_key in config.yaml or MODEL_API_KEY). "
+                "Muse Video is not available on the local or Chutes providers."
+            )
+        self.last_provider_used = "meta"
+        return client.generate_video(
+            prompt=prompt,
+            output_path=output_path,
+            duration=duration,
+            ratio=ratio,
+            model_override=model_override,
+            timeout_seconds=timeout_seconds,
+        )
 
     def parallel_actions_allowed(self) -> bool:
         """True when the selected provider is a cloud API.

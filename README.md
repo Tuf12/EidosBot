@@ -20,6 +20,7 @@ It is built to stay on one machine. Screen contents, notes, and workspace files 
 | `skills-manager` | Author and revise living `SKILL.md` procedures |
 | `batch-runner` | Checkpointed queues for large item lists |
 | `teacher` | Short spoken tutoring turns, tracked as a job |
+| `media-generation` | Images and short video clips from prompts via Meta Muse Image 2.0 / Muse Video 2.0 (needs the Meta key) |
 
 Shell commands that stay inside `~/EidosWorkspace` run in Bubblewrap. The home directory and the rest of the system are mounted read-only there, so workspace writes do not need a confirmation for every command. Host commands and destructive actions still go through the safety gate.
 

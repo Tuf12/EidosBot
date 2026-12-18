@@ -111,6 +111,14 @@ class RiskClassifier:
             sandboxed = bool(details.get("sandboxed", False))
             return RiskClassifier.classify_shell_command(command, cwd=cwd, sandboxed=sandboxed)
 
+        if action_type in ("generate_image", "generate_video"):
+            dest = details.get("path") or details.get("destination_path") or details.get("destination_dir") or ""
+            dest_abs = os.path.abspath(os.path.expanduser(dest)) if dest else ""
+            workspace_abs = os.path.abspath(os.path.expanduser("~/EidosWorkspace"))
+            if dest_abs and (dest_abs.startswith(workspace_abs) or dest_abs == workspace_abs):
+                return RiskLevel.LEVEL_0_PASSIVE, "Generate media into user workspace"
+            return RiskLevel.LEVEL_1_UI, f"Generate media to {dest or 'unknown path'}"
+
         if action_type in ("write_file", "delete_file", "append_file", "download_file"):
             if action_type == "delete_file":
                 target = details.get("path") or details.get("file_path") or ""

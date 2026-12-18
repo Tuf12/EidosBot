@@ -5,6 +5,7 @@ import logging
 import os
 from pathlib import Path
 import queue
+import re
 import threading
 import time
 import uuid
@@ -36,7 +37,14 @@ from eidos.memory.types import StepRecord, TaskScope
 from eidos.memory.user_store import UserStore
 from eidos.models.base import BaseModelClient, ToolCall
 from eidos.models.chutes_client import ChutesClient
-from eidos.models.meta_client import DEFAULT_META_MODEL, DEFAULT_REASONING_EFFORT, META_BASE_URL, MetaClient
+from eidos.models.meta_client import (
+    DEFAULT_IMAGE_MODEL,
+    DEFAULT_META_MODEL,
+    DEFAULT_REASONING_EFFORT,
+    DEFAULT_VIDEO_MODEL,
+    META_BASE_URL,
+    MetaClient,
+)
 from eidos.models.inflight import model_run_id
 from eidos.models.ollama_client import OllamaClient
 from eidos.models.compute_policy import ComputePolicy, compute_settings_from_config
@@ -53,6 +61,24 @@ from eidos.skills.manager import SkillManager
 from eidos.voice.voice_manager import VoiceManager
 
 logger = logging.getLogger(__name__)
+
+
+def _media_slug(prompt: str, fallback: str = "generated") -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (prompt or "").lower()).strip("-")
+    slug = slug[:48].strip("-")
+    return slug or fallback
+
+
+def _image_extension(data: bytes) -> str:
+    if data[:4] == b"RIFF":
+        return ".webp"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    return ".bin"
 
 # Backstop for a loop the stall check does not recognize. Desktop work stops
 # on a stall, on finish_task, or on the kill switch — not on a short step budget.
@@ -221,6 +247,8 @@ class AgentLoop:
             vision_model=meta_cfg.get("vision_model", DEFAULT_META_MODEL),
             reasoning_model=meta_cfg.get("reasoning_model", DEFAULT_META_MODEL),
             reasoning_effort=meta_cfg.get("reasoning_effort", DEFAULT_REASONING_EFFORT),
+            image_model=meta_cfg.get("image_model", DEFAULT_IMAGE_MODEL),
+            video_model=meta_cfg.get("video_model", DEFAULT_VIDEO_MODEL),
             timeout=float(meta_cfg.get("timeout_seconds", 300.0)),
             stream=meta_cfg.get("stream", True),
             recall_interceptor=self.recall_interceptor,
@@ -274,10 +302,12 @@ class AgentLoop:
         )
         self.downloads_dir = os.path.join(self.workspace_dir, "downloads")
         self.documents_dir = os.path.join(self.workspace_dir, "documents")
+        self.generated_dir = os.path.join(self.workspace_dir, "generated")
         try:
             os.makedirs(self.workspace_dir, exist_ok=True)
             os.makedirs(self.downloads_dir, exist_ok=True)
             os.makedirs(self.documents_dir, exist_ok=True)
+            os.makedirs(self.generated_dir, exist_ok=True)
             os.makedirs(os.path.join(self.workspace_dir, "jobs"), exist_ok=True)
             os.makedirs(os.path.join(self.workspace_dir, "skills"), exist_ok=True)
         except Exception as e:
@@ -1078,6 +1108,8 @@ class AgentLoop:
             self.meta.base_url = (meta_cfg.get("base_url") or self.meta.base_url).rstrip("/")
             self.meta.vision_model = meta_cfg.get("vision_model", self.meta.vision_model)
             self.meta.reasoning_model = meta_cfg.get("reasoning_model", self.meta.reasoning_model)
+            self.meta.image_model = meta_cfg.get("image_model", self.meta.image_model)
+            self.meta.video_model = meta_cfg.get("video_model", self.meta.video_model)
             effort = meta_cfg.get("reasoning_effort")
             if effort:
                 self.meta.reasoning_effort = str(effort).strip().lower()
@@ -3300,6 +3332,87 @@ class AgentLoop:
                 return {"success": False, "error": f"Denied by safety policy: {reason}"}, False
             res = self.web.download_file(url=url, destination_path=dest_dir, filename=filename)
             return res, False
+
+        # Media Generation Subsystem (Meta Muse Image / Muse Video)
+        if name == "generate_image":
+            prompt = str(args.get("prompt", "") or "").strip()
+            filename = args.get("filename")
+            try:
+                count = max(1, int(args.get("n", 1)))
+            except (TypeError, ValueError):
+                count = 1
+            os.makedirs(self.generated_dir, exist_ok=True)
+            base_name = os.path.basename(str(filename)) if filename else _media_slug(prompt)
+            stem, given_ext = (os.path.splitext(base_name) if filename else (base_name, ""))
+            dest = os.path.join(self.generated_dir, base_name)
+            allowed, reason = self.gatekeeper.evaluate(
+                "generate_image", {"prompt": prompt, "path": dest, "n": count}
+            )
+            if not allowed:
+                return {"success": False, "error": f"Denied by safety policy: {reason}"}, False
+            if not prompt:
+                return {"success": False, "error": "generate_image requires a prompt."}, False
+            try:
+                results = self.model.generate_image(prompt=prompt, n=count)
+            except Exception as exc:
+                return {"success": False, "error": str(exc)}, False
+            saved = []
+            for index, result in enumerate(results):
+                ext = given_ext or _image_extension(result.data)
+                name_out = f"{stem}-{index + 1}{ext}" if count > 1 else f"{stem}{ext}"
+                path_out = os.path.join(self.generated_dir, name_out)
+                with open(path_out, "wb") as fh:
+                    fh.write(result.data)
+                saved.append({"path": path_out, "bytes": len(result.data), "model": result.model})
+            return {
+                "success": True,
+                "prompt": prompt,
+                "model": saved[0]["model"] if saved else "",
+                "files": saved,
+                "path": saved[0]["path"] if saved else "",
+                "message": "Image saved. Call share_file with the path so the user can view it in the web app or desktop pill.",
+            }, False
+
+        if name == "generate_video":
+            prompt = str(args.get("prompt", "") or "").strip()
+            filename = args.get("filename")
+            duration = args.get("duration")
+            try:
+                duration = int(duration) if duration is not None else None
+            except (TypeError, ValueError):
+                duration = None
+            ratio = args.get("ratio")
+            os.makedirs(self.generated_dir, exist_ok=True)
+            base_name = os.path.basename(str(filename)) if filename else _media_slug(prompt) + ".mp4"
+            if filename and not base_name.lower().endswith((".mp4", ".mov", ".webm")):
+                base_name += ".mp4"
+            dest = os.path.join(self.generated_dir, base_name)
+            allowed, reason = self.gatekeeper.evaluate(
+                "generate_video",
+                {"prompt": prompt, "path": dest, "duration": duration, "ratio": ratio},
+            )
+            if not allowed:
+                return {"success": False, "error": f"Denied by safety policy: {reason}"}, False
+            if not prompt:
+                return {"success": False, "error": "generate_video requires a prompt."}, False
+            try:
+                result = self.model.generate_video(
+                    prompt=prompt,
+                    output_path=dest,
+                    duration=duration,
+                    ratio=str(ratio) if ratio else None,
+                )
+            except Exception as exc:
+                return {"success": False, "error": str(exc)}, False
+            return {
+                "success": True,
+                "prompt": prompt,
+                "model": result.model,
+                "video_id": result.video_id,
+                "seconds": result.seconds,
+                "path": result.path,
+                "message": "Video saved. Call share_file with the path so the user can view it in the web app or desktop pill.",
+            }, False
 
         if name == "open_in_browser":
             target = args.get("target") or args.get("url", "")

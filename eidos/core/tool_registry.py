@@ -858,6 +858,62 @@ class ToolRegistry:
                 },
             },
         },
+        # --- Media Generation Tools (Meta Muse Image / Muse Video) ---
+        "generate_image": {
+            "type": "function",
+            "function": {
+                "name": "generate_image",
+                "description": "Generate an image from a text prompt with Meta Muse Image (muse-image-2.0) via the Model API. Saves the image into ~/EidosWorkspace/generated/ and returns its path. Use share_file afterwards when the user should see it in the web app or desktop pill.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": {
+                            "type": "string",
+                            "description": "Text description of the image to generate.",
+                        },
+                        "filename": {
+                            "type": "string",
+                            "description": "Optional custom filename (e.g. 'sunset-over-lake.webp'). If omitted, one is derived from the prompt.",
+                        },
+                        "n": {
+                            "type": "integer",
+                            "description": "Number of images to generate (default 1).",
+                        },
+                    },
+                    "required": ["prompt"],
+                },
+            },
+        },
+        "generate_video": {
+            "type": "function",
+            "function": {
+                "name": "generate_video",
+                "description": "Generate a video clip from a text prompt with Meta Muse Video (muse-video-2.0) via the Model API. This is asynchronous: the clip typically takes 30-120 seconds to render. Saves the MP4 into ~/EidosWorkspace/generated/ and returns its path. Use share_file afterwards when the user should see it in the web app or desktop pill.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": {
+                            "type": "string",
+                            "description": "Text description of the video clip to generate, including motion and camera direction.",
+                        },
+                        "filename": {
+                            "type": "string",
+                            "description": "Optional custom filename (e.g. 'waves-at-dusk.mp4'). If omitted, one is derived from the prompt.",
+                        },
+                        "duration": {
+                            "type": "integer",
+                            "description": "Clip length in whole seconds, at most 30 (default 10).",
+                        },
+                        "ratio": {
+                            "type": "string",
+                            "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
+                            "description": "Aspect ratio (default 16:9).",
+                        },
+                    },
+                    "required": ["prompt"],
+                },
+            },
+        },
         "open_in_browser": {
             "type": "function",
             "function": {
