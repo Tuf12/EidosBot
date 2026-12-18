@@ -11,7 +11,13 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 
+from eidos.integrations.mcp_cache import (
+    MCPDiskCache,
+    compute_config_hash,
+    compute_tools_hash,
+)
 from eidos.integrations.mcp_config import MCPConfigManager, MCPServerConfig
+from eidos.integrations.mcp_tool_index import IndexedMCPTool, MCPToolIndex
 
 logger = logging.getLogger(__name__)
 
@@ -369,8 +375,15 @@ class HttpSseMCPSession(BaseMCPSession):
 class MCPClientManager:
     """Manages active MCP server sessions on a dedicated daemon thread with its own asyncio event loop."""
 
-    def __init__(self, config_manager: Optional[MCPConfigManager] = None):
+    def __init__(
+        self,
+        config_manager: Optional[MCPConfigManager] = None,
+        disk_cache: Optional[MCPDiskCache] = None,
+        tool_index: Optional[MCPToolIndex] = None,
+    ):
         self.config_manager = config_manager or MCPConfigManager()
+        self.disk_cache = disk_cache or MCPDiskCache()
+        self.tool_index = tool_index or MCPToolIndex()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._ready_event = threading.Event()
@@ -437,10 +450,34 @@ class MCPClientManager:
             self._sessions[server_name] = session
             return session
 
+    def _populate_memory_caches(self, server_name: str, raw_tools: List[Dict[str, Any]]) -> None:
+        """Populate in-memory tool and annotation caches for a server."""
+        self._tool_cache[server_name] = raw_tools
+        annot_map: Dict[str, Dict[str, Any]] = {}
+        for t in raw_tools:
+            t_name = str(t.get("name", ""))
+            ann = t.get("annotations") or {}
+            if isinstance(ann, dict):
+                annot_map[t_name] = ann
+        self._annotation_cache[server_name] = annot_map
+
     def list_tools(self, server_name: str, refresh: bool = False) -> List[Dict[str, Any]]:
-        """Synchronously query tools/list from server on the daemon event loop."""
+        """Return tools/list for a server, reading from persistent disk cache when valid."""
         if not refresh and server_name in self._tool_cache:
             return self._tool_cache[server_name]
+
+        cfg = self.config_manager.get_server_config(server_name)
+        cfg_hash = compute_config_hash(cfg) if cfg else ""
+
+        if not refresh:
+            cached = self.disk_cache.load(server_name, config_hash=cfg_hash if cfg else None)
+            if cached is not None:
+                self._populate_memory_caches(server_name, cached.tools)
+                try:
+                    self.tool_index.sync_server(server_name, cached.tools, cached.tools_hash)
+                except Exception as exc:
+                    logger.debug("MCPToolIndex sync failed for '%s': %s", server_name, exc)
+                return cached.tools
 
         self._ensure_running()
         if not self._loop:
@@ -454,21 +491,136 @@ class MCPClientManager:
         try:
             future = asyncio.run_coroutine_threadsafe(_do_list(), self._loop)
             raw_tools = future.result(timeout=15.0)
-            self._tool_cache[server_name] = raw_tools
-
-            # Cache annotations per tool
-            annot_map: Dict[str, Dict[str, Any]] = {}
-            for t in raw_tools:
-                t_name = str(t.get("name", ""))
-                ann = t.get("annotations") or {}
-                if isinstance(ann, dict):
-                    annot_map[t_name] = ann
-            self._annotation_cache[server_name] = annot_map
+            self._populate_memory_caches(server_name, raw_tools)
+            try:
+                tools_hash = self.disk_cache.save(server_name, cfg_hash, raw_tools)
+            except Exception as exc:
+                logger.debug("MCPDiskCache save failed for '%s': %s", server_name, exc)
+                tools_hash = compute_tools_hash(raw_tools)
+            try:
+                self.tool_index.sync_server(server_name, raw_tools, tools_hash)
+            except Exception as exc:
+                logger.debug("MCPToolIndex sync failed for '%s': %s", server_name, exc)
 
             return raw_tools
         except Exception as e:
             logger.warning("Error fetching tool list from MCP server '%s': %s", server_name, e)
+            # Graceful offline fallback to expired disk cache if available
+            if cfg:
+                expired = self.disk_cache.load(server_name, config_hash=cfg_hash, allow_expired=True)
+                if expired is not None:
+                    self._populate_memory_caches(server_name, expired.tools)
+                    return expired.tools
             return []
+
+    def search_tools(
+        self,
+        query: str,
+        servers: Optional[List[str]] = None,
+        top_k: int = 8,
+    ) -> List[IndexedMCPTool]:
+        """Search indexed MCP tools by semantic + lexical relevance, lazily indexing if needed."""
+        if servers:
+            for srv in servers:
+                if self.tool_index.get_server_meta(srv) is None:
+                    try:
+                        self.list_tools(srv)
+                    except Exception as exc:
+                        logger.debug("Lazy index failed for MCP server '%s': %s", srv, exc)
+        return self.tool_index.search(query, servers=servers, top_k=top_k)
+
+    def frequent_tools(
+        self,
+        servers: Optional[List[str]] = None,
+        limit: int = 6,
+    ) -> List[IndexedMCPTool]:
+        """Return tools that have succeeded on previous turns, most-used first."""
+        if servers:
+            for srv in servers:
+                if self.tool_index.get_server_meta(srv) is None:
+                    try:
+                        self.list_tools(srv)
+                    except Exception as exc:
+                        logger.debug("Lazy index failed for MCP server '%s': %s", srv, exc)
+        return self.tool_index.top_successful(servers=servers, limit=limit)
+
+    def record_tool_outcome(
+        self,
+        server_name: str,
+        tool_name: str,
+        success: bool,
+        goal: str = "",
+    ) -> bool:
+        """Store one real tool call so later turns can preload schemas that work."""
+        if self.tool_index.get_server_meta(server_name) is None:
+            try:
+                self.list_tools(server_name)
+            except Exception as exc:
+                logger.debug("Lazy index failed before recording '%s': %s", server_name, exc)
+        try:
+            return self.tool_index.record_use(server_name, tool_name, success=success, goal=goal)
+        except Exception as exc:
+            logger.debug("Failed recording MCP tool use for '%s/%s': %s", server_name, tool_name, exc)
+            return False
+
+    def lookup_tools(self, server_name: str, tool_names: List[str]) -> List[IndexedMCPTool]:
+        """Load full schemas for named tools, indexing the server first if needed."""
+        if self.tool_index.get_server_meta(server_name) is None:
+            try:
+                self.list_tools(server_name)
+            except Exception as exc:
+                logger.debug("Lazy index failed for MCP server '%s': %s", server_name, exc)
+        return self.tool_index.get_by_names(server_name, tool_names)
+
+    @staticmethod
+    def format_name_catalog(server_name: str, raw_tools: List[Dict[str, Any]]) -> str:
+        """Name, one-line description, and parameter names for every tool. No JSON schemas."""
+        lines = [
+            f"### MCP Server '{server_name}' ({len(raw_tools)} tools)",
+            "Every tool below is available on this turn.",
+            (
+                f"Call one immediately with `call_mcp_tool(server='{server_name}', tool='<name>', arguments={{...}})` "
+                "using the parameter names in parentheses."
+            ),
+            (
+                "Full JSON schemas are already loaded for tools this integration has used successfully "
+                "and for the closest matches to the current request. "
+                f"To load schemas for other names, call `list_mcp_tools(server='{server_name}', unlock=['<name>'])` "
+                f"or `search_mcp_tools(query, server='{server_name}')`."
+            ),
+        ]
+        for tool in raw_tools:
+            name = str(tool.get("name") or "").strip()
+            if not name:
+                continue
+            desc = str(tool.get("description") or "").strip().splitlines()[0] if tool.get("description") else ""
+            desc = " ".join(desc.split())
+            if len(desc) > 100:
+                desc = desc[:99] + "…"
+            schema = tool.get("inputSchema") if isinstance(tool.get("inputSchema"), dict) else {}
+            props = schema.get("properties") if isinstance(schema, dict) else None
+            param_names = list(props.keys()) if isinstance(props, dict) else []
+            shown = param_names[:8]
+            param_text = ", ".join(str(p) for p in shown)
+            if len(param_names) > len(shown):
+                param_text = f"{param_text}, +{len(param_names) - len(shown)}"
+            if param_text and desc:
+                lines.append(f"- {name} ({param_text}) — {desc}")
+            elif param_text:
+                lines.append(f"- {name} ({param_text})")
+            elif desc:
+                lines.append(f"- {name} — {desc}")
+            else:
+                lines.append(f"- {name}")
+        return "\n".join(lines)
+
+    def invalidate_server_cache(self, server_name: str) -> None:
+        """Clear in-memory, disk, and vector index caches for a server."""
+        with self._lock:
+            self._tool_cache.pop(server_name, None)
+            self._annotation_cache.pop(server_name, None)
+        self.disk_cache.invalidate(server_name)
+        self.tool_index.remove_server(server_name)
 
     def get_scoped_tool_schemas(
         self, server_name: str
@@ -476,7 +628,7 @@ class MCPClientManager:
         """Convert MCP tools to OpenAI function calling format.
 
         Returns:
-            (tool_schemas, compact_catalog_text_if_over_threshold, has_many_tools_flag)
+            (tool_schemas, compact_notice_text_if_over_threshold, has_many_tools_flag)
         """
         raw_tools = self.list_tools(server_name)
         if not raw_tools:
@@ -484,14 +636,10 @@ class MCPClientManager:
 
         count = len(raw_tools)
         if count > MAX_DIRECT_TOOLS_THRESHOLD:
-            # Over 20 tools: expose catalog in prompt and provide call_mcp_tool
-            catalog_lines = [f"### Available Tools for MCP Server '{server_name}':"]
-            for t in raw_tools:
-                t_name = t.get("name", "")
-                t_desc = t.get("description", "").strip() or "No description"
-                catalog_lines.append(f"- `mcp__{server_name}__{t_name}`: {t_desc}")
-            catalog_text = "\n".join(catalog_lines)
-            return [], catalog_text, True
+            # Over 20 tools: keep every name visible, but load full JSON schemas only for
+            # tools this server has used successfully plus a few matches for the current goal.
+            notice_text = self.format_name_catalog(server_name, raw_tools)
+            return [], notice_text, True
 
         # <= 20 tools: map each tool to mcp__<server>__<tool> schema
         schemas: List[Dict[str, Any]] = []
@@ -587,6 +735,10 @@ class MCPClientManager:
     def stop(self) -> None:
         """Stop all sessions and shutdown the background event loop."""
         self.close_all()
+        try:
+            self.tool_index.close()
+        except Exception:
+            pass
         with self._lock:
             if self._loop and self._loop.is_running():
                 self._loop.call_soon_threadsafe(self._loop.stop)

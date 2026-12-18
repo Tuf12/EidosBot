@@ -12,6 +12,7 @@ import requests
 from eidos.memory.episodic_store import EpisodicStore
 from eidos.memory.types import ConversationHit, EpisodicSearchResult, TaskScope
 from eidos.models.base import ModelResponse, ToolCall
+from eidos.models.ollama_options import keep_alive_for_model
 
 logger = logging.getLogger(__name__)
 
@@ -374,6 +375,7 @@ class RecallStreamInterceptor:
                 "model": model_name,
                 "messages": current_messages,
                 "stream": True,
+                "keep_alive": keep_alive_for_model(model_name),
                 "options": options,
             }
             if tools:
@@ -500,6 +502,9 @@ class RecallStreamInterceptor:
                         resp.close()
                     except Exception:
                         pass
+
+            if _stop_requested(should_stop):
+                return _cancelled_response(model_name)
 
             if not interception_triggered:
                 # Generation completed naturally without hitting new <recall> tags
@@ -717,6 +722,9 @@ class RecallStreamInterceptor:
                         resp.close()
                     except Exception:
                         pass
+
+            if _stop_requested(should_stop):
+                return _cancelled_response(model_name)
 
             if not interception_triggered:
                 total_content += round_content

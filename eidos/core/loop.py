@@ -15,7 +15,7 @@ from eidos.actions.shell import ShellExecutor
 from eidos.browser.manager import PlaywrightManager
 from eidos.core.clock import EidosClock
 from eidos.core.task_run import TaskRun, current_run
-from eidos.core.context import EIDOS_TOOLS, build_system_prompt
+from eidos.core.context import EIDOS_TOOLS, build_system_prompt, format_user_turn_for_model
 from eidos.core.stall import StallTracker
 from eidos.core.telemetry import AgentTelemetryObserver, WorkerTelemetrySnapshot
 from eidos.core.tool_registry import ToolRegistry
@@ -179,6 +179,8 @@ class AgentLoop:
         self.mcp_config = MCPConfigManager()
         self.mcp_client = MCPClientManager(config_manager=self.mcp_config)
         self.active_integration_focus: Optional[str] = None
+        self._unlocked_mcp_tools: Dict[str, Dict[str, Any]] = {}
+        self._mcp_task_goal: str = ""
 
         self.ollama = OllamaClient(
             base_url=local_cfg.get("base_url", "http://localhost:11434"),
@@ -281,9 +283,11 @@ class AgentLoop:
         except Exception as e:
             logger.warning("Could not pre-create workspace directories: %s", e)
 
+        safety_cfg = self.config.get("safety", {}) or {}
         self.shell = ShellExecutor(
             gatekeeper=self.gatekeeper,
             sandbox_config=self.config.get("sandbox"),
+            sudo_askpass_enabled=bool(safety_cfg.get("sudo_askpass_enabled", True)),
         )
         self.shell.stop_checker = self.is_stop_requested
         self.inputs = InputSimulator(gatekeeper=self.gatekeeper)
@@ -585,17 +589,51 @@ class AgentLoop:
             return runs
         return runs
 
+    # Seconds a stopped run may keep unwinding before it is detached so its
+    # conversation (and the UI) are free even if a call cannot be interrupted.
+    _STOP_DETACH_GRACE_SEC = 5.0
+
+    def _schedule_run_detach(self, run: TaskRun) -> None:
+        """Free a stopped run whose thread is stuck in an uninterruptible call.
+
+        The worker thread keeps running (daemon) and will exit when its
+        blocked call returns; its stop flag is already set, so the loop will
+        discard the late result. Detaching only unregisters the run so new
+        tasks for the conversation are admitted and the run no longer shows
+        as active in the pill or web app.
+        """
+
+        def _detach() -> None:
+            with self._task_runs_lock:
+                if self._task_runs.get(run.run_id) is not run or run.finished:
+                    return
+                run.finished = True
+                self._task_runs.pop(run.run_id, None)
+            self._drop_model_run(run.run_id)
+            logger.warning(
+                "Task %s did not stop within %.0fs; detached so the conversation is free.",
+                run.run_id,
+                self._STOP_DETACH_GRACE_SEC,
+            )
+
+        timer = threading.Timer(self._STOP_DETACH_GRACE_SEC, _detach)
+        timer.daemon = True
+        timer.start()
+
     def cancel_task(self, conversation_id: Optional[str] = None) -> None:
         """Stop one conversation's task. Speech keeps playing when a cloud API is selected."""
         logger.info("AgentLoop task cancellation requested.")
         for run in self._runs_for_stop(conversation_id):
             run.stop.set()
             self._abort_model(run.run_id)
+            self._schedule_run_detach(run)
         if not self.parallel_actions_allowed():
             self._stop_voice()
         try:
             if hasattr(self, "jobs") and self.jobs and self.jobs.is_worker_running():
-                self.jobs.stop_background_worker(timeout=2.0)
+                # Signal+pause only: joining here would stall the GUI thread
+                # or the gateway event loop for the length of the join.
+                self.jobs.stop_background_worker(timeout=0.0)
         except Exception:
             pass
 
@@ -604,11 +642,12 @@ class AgentLoop:
         logger.info("AgentLoop cancelling every task.")
         for run in self._live_runs():
             run.stop.set()
+            self._schedule_run_detach(run)
         self._abort_model(None)
         self._stop_voice()
         try:
             if hasattr(self, "jobs") and self.jobs and self.jobs.is_worker_running():
-                self.jobs.stop_background_worker(timeout=2.0)
+                self.jobs.stop_background_worker(timeout=0.0)
         except Exception:
             pass
 
@@ -1073,6 +1112,8 @@ class AgentLoop:
         if safety_cfg:
             self.gatekeeper.confirm_level_1_ui = safety_cfg.get("confirm_level_1_ui", self.gatekeeper.confirm_level_1_ui)
             self.gatekeeper.confirm_level_2_shell = safety_cfg.get("confirm_level_2_shell", self.gatekeeper.confirm_level_2_shell)
+            if "sudo_askpass_enabled" in safety_cfg:
+                self.shell.sudo_askpass_enabled = bool(safety_cfg.get("sudo_askpass_enabled", True))
 
         # Update Sandbox settings
         sandbox_cfg = new_config.get("sandbox")
@@ -1326,9 +1367,22 @@ class AgentLoop:
         else:
             self.voice.speak(clean_text, blocking=False)
 
+    @staticmethod
+    def _content_char_count(content: Any) -> int:
+        """Text length of a message content value (multimodal parts: text only)."""
+        if isinstance(content, str):
+            return len(content)
+        if isinstance(content, list):
+            return sum(
+                len(str(part.get("text") or ""))
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        return 0
+
     def _compact_context_if_needed(self, messages: List[Dict[str, Any]], max_chars: int = 48000) -> None:
         """Prune older tool observations to prevent prompt context bloat on long multi-step tasks."""
-        total_chars = sum(len(m.get("content") or "") for m in messages)
+        total_chars = sum(self._content_char_count(m.get("content")) for m in messages)
         if total_chars <= max_chars:
             return
 
@@ -1629,13 +1683,18 @@ class AgentLoop:
             try:
                 schemas, _, has_many = self.mcp_client.get_scoped_tool_schemas(server_name)
                 if has_many:
-                    if "call_mcp_tool" not in req_tools:
-                        req_tools.append("call_mcp_tool")
+                    for tool_name in ("search_mcp_tools", "list_mcp_tools", "call_mcp_tool"):
+                        if tool_name not in req_tools:
+                            req_tools.append(tool_name)
                 else:
                     for sc in schemas:
                         extra_mcp_tools.append(sc)
             except Exception as e:
                 logger.debug("Failed discovering MCP tools for integration '%s': %s", int_name, e)
+
+        if self._unlocked_mcp_tools:
+            for sc in self._unlocked_mcp_tools.values():
+                extra_mcp_tools.append(sc)
 
         base_or_scoped = ToolRegistry.get_scoped_tools(req_tools) if req_tools else ToolRegistry.get_base_tools()
         if extra_mcp_tools:
@@ -1647,6 +1706,94 @@ class AgentLoop:
                     seen_names.add(s_name)
 
         return base_or_scoped
+
+    def _active_mcp_server_names(self) -> List[str]:
+        """Return deduplicated MCP server names attached to the active job or integration focus."""
+        active_ints: List[str] = []
+        if self.active_job:
+            active_ints = self.mcp_config.resolve_job_integrations(self.active_job)
+        elif self.active_integration_focus:
+            active_ints = [self.active_integration_focus]
+
+        servers: List[str] = []
+        for int_name in active_ints:
+            rec = self.mcp_config.get_integration(int_name)
+            srv = rec.server if rec else int_name
+            if srv and srv not in servers:
+                servers.append(srv)
+        return servers
+
+    def _large_mcp_servers(self) -> List[str]:
+        """Attached servers that publish more tools than the direct-schema threshold."""
+        large_servers: List[str] = []
+        for srv in self._active_mcp_server_names():
+            try:
+                _, _, has_many = self.mcp_client.get_scoped_tool_schemas(srv)
+                if has_many:
+                    large_servers.append(srv)
+            except Exception as exc:
+                logger.debug("Failed checking MCP server '%s' for pre-retrieval: %s", srv, exc)
+        return large_servers
+
+    def _unlock_mcp_hits(self, hits: List[Any]) -> None:
+        for hit in hits:
+            self._unlocked_mcp_tools[hit.tool_key] = hit.to_openai_schema()
+
+    def _unlock_learned_mcp_tools(self, limit: int = 6) -> int:
+        """Preload full schemas for tools this integration has already used successfully."""
+        servers = self._large_mcp_servers()
+        if not servers:
+            return 0
+        try:
+            hits = self.mcp_client.frequent_tools(servers, limit=limit)
+        except Exception as exc:
+            logger.debug("MCP learned-tool lookup failed: %s", exc)
+            return 0
+        before = len(self._unlocked_mcp_tools)
+        self._unlock_mcp_hits(hits)
+        return len(self._unlocked_mcp_tools) - before
+
+    def _pre_retrieve_mcp_tools(self, user_goal: str, top_k: int = 6) -> None:
+        """Unlock learned schemas first, then a few semantic matches for this goal.
+
+        Once an integration has successful calls, discovery shrinks to two extra tools.
+        A cold server still unlocks `top_k` semantic matches. The full name list stays
+        in the system prompt either way.
+        """
+        self._unlocked_mcp_tools.clear()
+        learned = self._unlock_learned_mcp_tools(limit=6)
+        large_servers = self._large_mcp_servers()
+        if not large_servers or not (user_goal or "").strip():
+            return
+
+        semantic_k = 2 if learned else top_k
+        if semantic_k <= 0:
+            return
+        try:
+            hits = self.mcp_client.search_tools(user_goal, servers=large_servers, top_k=semantic_k)
+            self._unlock_mcp_hits(hits)
+        except Exception as exc:
+            logger.debug("MCP Tool RAG pre-retrieval failed: %s", exc)
+
+    @staticmethod
+    def _mcp_result_ok(result: Any) -> bool:
+        if not isinstance(result, dict):
+            return result is not None
+        if result.get("isError") is True or result.get("success") is False:
+            return False
+        return True
+
+    def _note_mcp_tool_use(self, server_name: str, tool_name: str, result: Any) -> None:
+        """Record a real call so the next turn can preload schemas that have worked."""
+        try:
+            self.mcp_client.record_tool_outcome(
+                server_name,
+                tool_name,
+                success=self._mcp_result_ok(result),
+                goal=getattr(self, "_mcp_task_goal", "") or "",
+            )
+        except Exception as exc:
+            logger.debug("Failed recording MCP tool outcome: %s", exc)
 
     def _resolve_step_ceiling(self, max_steps: Optional[int]) -> tuple[int, bool]:
         """Return (ceiling, explicit).
@@ -2065,10 +2212,16 @@ class AgentLoop:
         max_steps: Optional[int] = None,
         speak_summary: bool = True,
         conversation_id: Optional[str] = None,
+        image_parts: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Run until the goal is finished, the task stalls, or the step ceiling is hit.
 
         A cloud provider can host more than one of these. Local Ollama admits one.
+
+        ``image_parts`` are OpenAI-style multimodal parts for photos attached
+        to this turn. They ride only in this run's in-memory first user
+        message (and only when the router sends chat straight to a
+        vision-capable cloud model); stored history stays text-only.
         """
         step_ceiling, explicit_step_cap = self._resolve_step_ceiling(max_steps)
         conv_id = conversation_id or self.active_conversation_id or ""
@@ -2110,6 +2263,8 @@ class AgentLoop:
                     self.active_skill = self.skills.load_skill(skill_name)
             else:
                 self.active_skill = None
+            self._mcp_task_goal = user_goal
+            self._pre_retrieve_mcp_tools(user_goal)
             self._emit("on_task_start", user_goal)
             if not self.parallel_actions_allowed():
                 self._stop_voice()
@@ -2118,8 +2273,11 @@ class AgentLoop:
                 step_ceiling=step_ceiling,
                 explicit_step_cap=explicit_step_cap,
                 speak_summary=speak_summary,
+                image_parts=image_parts,
             )
         finally:
+            self._unlocked_mcp_tools.clear()
+            self._mcp_task_goal = ""
             self.telemetry.reset()
             current_run.reset(run_token)
             model_run_id.reset(model_token)
@@ -2136,6 +2294,7 @@ class AgentLoop:
         step_ceiling: int,
         explicit_step_cap: bool,
         speak_summary: bool,
+        image_parts: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         # Start trajectory logging
         episode_id: Optional[str] = None
@@ -2227,7 +2386,21 @@ class AgentLoop:
         for msg in self._conversation_tail(history):
             messages.append(msg)
 
-        messages.append({"role": "user", "content": f"User Goal: {user_goal}"})
+        user_content: Any = format_user_turn_for_model(user_goal)
+        native_parts = [p for p in (image_parts or []) if isinstance(p, dict)]
+        supports_native = getattr(self.router, "supports_native_images", None)
+        if native_parts and callable(supports_native) and supports_native():
+            text = (
+                f"{user_content}\n\n"
+                "[Attached image(s) are included directly in this message. "
+                "Answer from what you see in them; do not open, screenshot, "
+                "or run OCR on the attached files unless a detail is illegible.]"
+            )
+            user_content = [{"type": "text", "text": text}, *native_parts]
+        messages.append({"role": "user", "content": user_content})
+        # History and the conversation store keep the text goal only: the
+        # image parts live solely in this run's message list above, so later
+        # turns never resend the base64 payload.
         history.append({"role": "user", "content": user_goal})
         bound_conversation = self._bound_conversation_id()
         if self.conversation_store and bound_conversation:
@@ -3523,6 +3696,7 @@ class AgentLoop:
                 return {"success": False, "error": str(exc)}, False
             try:
                 self.mcp_client.close_server(server_name)
+                self.mcp_client.invalidate_server_cache(server_name)
             except Exception as exc:
                 logger.debug("Could not reset MCP session '%s': %s", server_name, exc)
             return {"success": True, "server": entry}, False
@@ -3547,6 +3721,7 @@ class AgentLoop:
                 return {"success": False, "error": str(exc)}, False
             try:
                 self.mcp_client.close_server(server_name)
+                self.mcp_client.invalidate_server_cache(server_name)
             except Exception:
                 pass
             if not removed:
@@ -3594,6 +3769,8 @@ class AgentLoop:
             self.active_job = None
             self.active_skill = None
             self.active_integration_focus = target_int
+            self._unlocked_mcp_tools.clear()
+            self._unlock_learned_mcp_tools()
             if hasattr(self, "jobs") and self.jobs:
                 self.jobs.focus_manager.set_integration_focus(target_int)
 
@@ -3761,6 +3938,108 @@ class AgentLoop:
             return res, False
 
         # --- Model Context Protocol (MCP) Dynamic Tool Dispatch (PROJECT_JOBS.md Section 13) ---
+        if name == "list_mcp_tools":
+            server_filter = (args.get("server") or "").strip()
+            active_servers = self._active_mcp_server_names()
+            if server_filter:
+                target_servers = [server_filter]
+            elif active_servers:
+                target_servers = active_servers
+            else:
+                target_servers = []
+
+            unlock_names = args.get("unlock") or []
+            if isinstance(unlock_names, str):
+                unlock_names = [part.strip() for part in unlock_names.split(",") if part.strip()]
+            elif isinstance(unlock_names, list):
+                unlock_names = [str(part).strip() for part in unlock_names if str(part).strip()]
+            else:
+                unlock_names = []
+
+            catalog: List[Dict[str, Any]] = []
+            unlocked: List[str] = []
+            for srv in target_servers:
+                try:
+                    raw_tools = self.mcp_client.list_tools(srv)
+                except Exception as exc:
+                    logger.debug("list_mcp_tools failed for '%s': %s", srv, exc)
+                    continue
+                for tool in raw_tools:
+                    tool_name = str(tool.get("name") or "").strip()
+                    if not tool_name:
+                        continue
+                    desc = str(tool.get("description") or "").strip().splitlines()
+                    desc_line = " ".join(desc[0].split()) if desc else ""
+                    schema = tool.get("inputSchema") if isinstance(tool.get("inputSchema"), dict) else {}
+                    props = schema.get("properties") if isinstance(schema, dict) else {}
+                    catalog.append({
+                        "server": srv,
+                        "name": tool_name,
+                        "description": desc_line[:160],
+                        "parameters": list(props.keys()) if isinstance(props, dict) else [],
+                    })
+                if unlock_names:
+                    hits = self.mcp_client.lookup_tools(srv, unlock_names)
+                    for hit in hits:
+                        self._unlocked_mcp_tools[hit.tool_key] = hit.to_openai_schema()
+                        unlocked.append(hit.tool_key)
+
+            return {
+                "success": True,
+                "count": len(catalog),
+                "tools": catalog,
+                "unlocked": unlocked,
+                "message": (
+                    f"Listed {len(catalog)} MCP tool(s)."
+                    + (f" Unlocked {len(unlocked)} full schema(s) for the next step." if unlocked else "")
+                ),
+            }, False
+
+        if name == "search_mcp_tools":
+            query = (args.get("query") or "").strip()
+            if not query:
+                return {"success": False, "error": "query is required."}, False
+            server_filter = (args.get("server") or "").strip()
+            try:
+                top_k = int(args.get("top_k") or 8)
+            except (TypeError, ValueError):
+                top_k = 8
+            top_k = max(1, min(15, top_k))
+
+            active_servers = self._active_mcp_server_names()
+            if server_filter:
+                target_servers = [server_filter]
+            elif active_servers:
+                target_servers = active_servers
+            else:
+                target_servers = None
+
+            hits = self.mcp_client.search_tools(query, servers=target_servers, top_k=top_k)
+            unlocked: List[Dict[str, Any]] = []
+            for hit in hits:
+                self._unlocked_mcp_tools[hit.tool_key] = hit.to_openai_schema()
+                props = (hit.input_schema or {}).get("properties") if isinstance(hit.input_schema, dict) else {}
+                unlocked.append({
+                    "tool": hit.tool_key,
+                    "server": hit.server_name,
+                    "name": hit.tool_name,
+                    "description": hit.description,
+                    "parameters": list(props.keys()) if isinstance(props, dict) else [],
+                    "score": round(hit.score, 4),
+                })
+
+            return {
+                "success": True,
+                "query": query,
+                "unlocked_count": len(unlocked),
+                "tools": unlocked,
+                "message": (
+                    f"Unlocked {len(unlocked)} MCP tool schema(s) for subsequent steps."
+                    if unlocked
+                    else "No matching MCP tools found."
+                ),
+            }, False
+
         if name.startswith("mcp__"):
             parts = name.split("__", 2)
             if len(parts) < 3:
@@ -3786,6 +4065,7 @@ class AgentLoop:
                 scope.integration = server_name
 
             res = self.mcp_client.call_tool(server_name, remote_tool, args)
+            self._note_mcp_tool_use(server_name, remote_tool, res)
             return res, False
 
         if name == "call_mcp_tool":
@@ -3815,6 +4095,7 @@ class AgentLoop:
                 scope.integration = server_name
 
             res = self.mcp_client.call_tool(server_name, remote_tool, tool_args)
+            self._note_mcp_tool_use(server_name, remote_tool, res)
             return res, False
 
         return {"error": f"Unknown tool name '{name}'"}, False

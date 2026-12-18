@@ -149,6 +149,7 @@ class KokoroTTS:
         voice: Optional[str] = None,
         speed: Optional[float] = None,
         pieces: Optional[List[str]] = None,
+        owner: Optional[str] = None,
     ) -> Iterator[str]:
         """Yield WAV file paths for each streamed Kokoro audio chunk."""
         prepared = prepare_stream(
@@ -170,6 +171,7 @@ class KokoroTTS:
                     voice=prepared.voice,
                     speed=prepared.speed,
                     pieces=stream_pieces,
+                    owner=owner,
                 ):
                     yield decode_chunk_to_wav(chunk)
                 return
@@ -285,6 +287,12 @@ class KokoroTTS:
             except Exception:
                 pass
         self._playback.stop()
+
+    def cancel_owner(self, owner: str) -> None:
+        """Cancel only the Kokoro stream started for this owner."""
+        worker = self._worker
+        if worker is not None:
+            worker.cancel_owner(owner)
 
     def shutdown(self):
         """Stop playback and tear down the warm Kokoro worker."""

@@ -9,7 +9,7 @@ interface SharedFilesProps {
   readAloud?: Omit<ReadAloudControl, 'playbackPrefix'>;
 }
 
-type PreviewKind = 'image' | 'pdf' | 'text' | 'html' | 'video' | 'binary';
+type PreviewKind = 'image' | 'pdf' | 'document' | 'text' | 'html' | 'video' | 'binary';
 
 const TEXT_EXT = new Set([
   'md', 'txt', 'json', 'csv', 'py', 'ts', 'tsx', 'js', 'jsx', 'yaml', 'yml',
@@ -42,6 +42,17 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function isOfficeDocument(file: SharedFile): boolean {
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  const mime = (file.mime || '').toLowerCase();
+  if (ext === 'docx' || ext === 'odt') return true;
+  return mime.includes('wordprocessingml') || mime.includes('opendocument.text');
+}
+
+function isPagedPreview(kind: PreviewKind): boolean {
+  return kind === 'pdf' || kind === 'document';
+}
+
 function previewKind(file: SharedFile): PreviewKind {
   const ext = file.name.split('.').pop()?.toLowerCase() || '';
   const mime = (file.mime || '').toLowerCase();
@@ -49,6 +60,7 @@ function previewKind(file: SharedFile): PreviewKind {
   if (ext === 'svg' || mime.includes('svg')) return 'html';
   if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext) || mime.startsWith('image/')) return 'image';
   if (ext === 'pdf' || mime === 'application/pdf') return 'pdf';
+  if (isOfficeDocument(file)) return 'document';
   if (isPlayableVideo(file)) return 'video';
   if (mime.startsWith('text/') || mime.includes('json') || TEXT_EXT.has(ext)) return 'text';
   return 'binary';
@@ -57,7 +69,7 @@ function previewKind(file: SharedFile): PreviewKind {
 function isFileReadable(file: SharedFile): boolean {
   if (file.missing) return false;
   const kind = previewKind(file);
-  return kind === 'text' || kind === 'html' || kind === 'pdf';
+  return kind === 'text' || kind === 'html' || isPagedPreview(kind);
 }
 
 function extractSpeechFromHtml(html: string): string {
@@ -80,7 +92,7 @@ async function getFileSpeechText(file: SharedFile, token: string, existingText?:
   let rawText = existingText || '';
 
   if (!rawText) {
-    const isPdf = kind === 'pdf';
+    const isPdf = isPagedPreview(kind);
     const base = fileUrl(token, file.id, false);
     const url = isPdf ? `${base}&text=1` : base;
     const res = await fetch(url);
@@ -95,7 +107,7 @@ async function getFileSpeechText(file: SharedFile, token: string, existingText?:
 
   if (kind === 'html') {
     speechText = extractSpeechFromHtml(rawText);
-  } else if (kind === 'pdf') {
+  } else if (isPagedPreview(kind)) {
     speechText = rawText.replace(/\x0c/g, '\n').replace(/\r\n/g, '\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
   } else if (file.name.toLowerCase().endsWith('.md') || (file.mime || '').includes('markdown')) {
     speechText = markdownToPlainText(rawText);
@@ -263,6 +275,114 @@ export function SharedFiles({ files, token, readAloud }: SharedFilesProps) {
         />
       )}
     </>
+  );
+}
+
+function previewQuery(token: string): string {
+  return new URLSearchParams({ token }).toString();
+}
+
+function PagedDocumentPreview({
+  fileId,
+  token,
+  fullscreen,
+}: {
+  fileId: string;
+  token: string;
+  fullscreen: boolean;
+}) {
+  const [pages, setPages] = useState(0);
+  const [shown, setShown] = useState(4);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [failedPages, setFailedPages] = useState<Record<number, boolean>>({});
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    setPages(0);
+    setShown(4);
+    setFailedPages({});
+    const url = `/api/files/${encodeURIComponent(fileId)}/preview?${previewQuery(token)}`;
+    fetch(url)
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || `Could not preview this file (${res.status})`);
+        }
+        return Number(data.pages) || 0;
+      })
+      .then((count) => {
+        if (!cancelled) setPages(count);
+      })
+      .catch((err: Error) => {
+        if (!cancelled) setError(err.message || 'Could not preview this file');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fileId, token]);
+
+  const visible = Math.min(pages, shown);
+
+  return (
+    <div className={fullscreen ? 'flex-1 min-h-0 h-full overflow-y-auto' : 'max-h-[70dvh] overflow-y-auto'}>
+      {loading && (
+        <div className="flex items-center gap-2 text-xs text-[#6272a4] py-8 justify-center">
+          <Loader2 className="w-4 h-4 animate-spin" />
+          Preparing document…
+        </div>
+      )}
+      {error && (
+        <div className="text-xs text-[#ff5555] bg-[#ff5555]/10 border border-[#ff5555]/30 rounded-lg p-3">
+          {error}
+        </div>
+      )}
+      {!loading && !error && pages === 0 && (
+        <div className="text-xs text-[#f8f8f2] leading-relaxed">This document has no pages to show.</div>
+      )}
+      {!loading && !error && visible > 0 && (
+        <div className="flex flex-col gap-3">
+          {Array.from({ length: visible }, (_, index) => {
+            const page = index + 1;
+            const src = `/api/files/${encodeURIComponent(fileId)}/preview/${page}?${previewQuery(token)}`;
+            return (
+              <figure key={page} className="m-0">
+                {failedPages[page] ? (
+                  <div className="text-xs text-[#ff5555] bg-[#ff5555]/10 border border-[#ff5555]/30 rounded-lg p-3">
+                    Could not render page {page}.
+                  </div>
+                ) : (
+                  <img
+                    src={src}
+                    alt={`Page ${page}`}
+                    decoding="async"
+                    onError={() => setFailedPages((current) => ({ ...current, [page]: true }))}
+                    className="w-full h-auto bg-white rounded-lg shadow"
+                  />
+                )}
+                <figcaption className="mt-1 text-center text-[10px] text-[#6272a4]">
+                  Page {page} of {pages}
+                </figcaption>
+              </figure>
+            );
+          })}
+          {shown < pages && (
+            <button
+              type="button"
+              onClick={() => setShown((count) => Math.min(pages, count + 4))}
+              className="mx-auto px-3 py-1.5 rounded-lg text-[11px] font-semibold text-[#bd93f9] border border-[#44475a] hover:border-[#bd93f9]"
+            >
+              Show more pages ({pages - shown} left)
+            </button>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -759,7 +879,7 @@ function FileViewer({
           isFullscreen
             ? 'h-full flex-1 rounded-none border-0 shadow-none'
             : `max-h-[85dvh] border border-[#44475a] rounded-2xl shadow-2xl ${
-                htmlPreview || kind === 'video' ? 'max-w-5xl' : 'max-w-2xl'
+                htmlPreview || kind === 'video' || isPagedPreview(kind) ? 'max-w-5xl' : 'max-w-2xl'
               }`
         }`}
       >
@@ -889,7 +1009,7 @@ function FileViewer({
             className={`w-full h-full flex flex-col ${
               isFullscreen
                 ? `p-3 ${
-                    kind === 'pdf' ||
+                    isPagedPreview(kind) ||
                     kind === 'video' ||
                     (kind === 'html' && !showHtmlSource) ||
                     kind === 'image'
@@ -920,22 +1040,8 @@ function FileViewer({
                 }`}
               />
             )}
-            {!loading && !error && kind === 'pdf' && (
-              <div className="relative w-full flex-1 min-h-0 h-full flex flex-col">
-                <iframe
-                  title={file.name}
-                  src={url}
-                  className={`w-full rounded-lg bg-white border-0 ${
-                    isFullscreen ? 'flex-1 min-h-0 h-full' : 'h-[70dvh]'
-                  }`}
-                />
-                {isFullscreen && (
-                  <div
-                    className="absolute inset-0 z-10"
-                    title="Pinch to zoom, drag to pan"
-                  />
-                )}
-              </div>
+            {!loading && !error && isPagedPreview(kind) && (
+              <PagedDocumentPreview fileId={file.id} token={token} fullscreen={isFullscreen} />
             )}
             {!loading && !error && kind === 'html' && !showHtmlSource && (
               <div className="relative w-full flex-1 min-h-0 h-full flex flex-col">

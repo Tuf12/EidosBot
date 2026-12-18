@@ -6,6 +6,7 @@ socket and leaves another run's request alone. A kill closes every ticket.
 
 from contextvars import ContextVar
 import logging
+import socket
 import threading
 from typing import Any, Dict, Optional
 
@@ -59,7 +60,7 @@ class InflightRequest:
                 self._response = None
 
     def abort(self) -> None:
-        """Mark this call cancelled and close whatever is currently open."""
+        """Mark this call cancelled and interrupt whatever is currently open."""
         self._cancelled.set()
         with self._lock:
             session = self._session
@@ -68,9 +69,53 @@ class InflightRequest:
         self._close(session)
 
     @staticmethod
-    def _close(obj: Optional[Any]) -> None:
+    def _find_socket(obj: Any) -> Optional[socket.socket]:
+        """Locate the live socket under a requests/urllib3 response, if any."""
+        seen = set()
+        stack = [obj]
+        while stack and len(seen) < 100:
+            cur = stack.pop()
+            if cur is None or id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            if isinstance(cur, socket.socket):
+                return cur
+            for attr in ("raw", "_original_response", "_connection", "connection", "fp", "_fp", "sock", "_sock"):
+                try:
+                    nxt = getattr(cur, attr, None)
+                except Exception:
+                    continue
+                if nxt is not None and not isinstance(nxt, (str, bytes, int, float, bool)):
+                    stack.append(nxt)
+        return None
+
+    @classmethod
+    def _close(cls, obj: Optional[Any]) -> None:
+        """Interrupt a blocked read without ever stalling the calling thread.
+
+        ``Response.close()`` from another thread blocks behind the in-progress
+        buffered read (it waits on the reader's lock), which froze the pill UI
+        thread and the gateway event loop on Stop. Shutting down the underlying
+        socket first wakes the reader with EOF; when no socket is reachable,
+        the close runs on a daemon thread so abort() always returns promptly.
+        """
         if obj is None:
             return
+        sock = cls._find_socket(obj)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            cls._close_quietly(obj)
+            return
+        thread = threading.Thread(
+            target=cls._close_quietly, args=(obj,), name="InflightClose", daemon=True
+        )
+        thread.start()
+
+    @staticmethod
+    def _close_quietly(obj: Any) -> None:
         try:
             obj.close()
         except Exception:

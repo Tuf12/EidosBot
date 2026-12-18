@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Optional
 
 import numpy as np
@@ -19,6 +20,9 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 _END_SLACK_SEC = 0.05
+# A stream can report inactive for a moment after start(). Closing it in that
+# window drops the clip and leaves the pill waiting on Play.
+_STREAM_START_GRACE_SEC = 0.75
 
 
 def _mono_float(pcm: np.ndarray) -> np.ndarray:
@@ -52,8 +56,11 @@ class ClipPlayer:
         self._cursor = 0
         self._active = False
         self._playing = False
+        self._wants_play = False
         self._paused = False
         self._complete = False
+        self._output_failed = False
+        self._stream_started_at = 0.0
         self._stream = None
         self._enable_output = enable_output
         self._sd = None
@@ -98,8 +105,11 @@ class ClipPlayer:
             self._rate = 48000
             self._active = True
             self._playing = False
+            self._wants_play = False
             self._paused = False
             self._complete = False
+            self._output_failed = False
+            self._stream_started_at = 0.0
 
     def append(self, pcm: np.ndarray, sample_rate: int) -> None:
         incoming = _mono_float(pcm)
@@ -119,8 +129,10 @@ class ClipPlayer:
             self._cues.append(int(self._pcm.size))
             self._pcm = np.concatenate([self._pcm, samples])
             if not self._paused and not self._finished_locked():
+                # The Qt playback timer opens the device. Opening it here, on the
+                # synthesis thread, comes up silent until the user presses Play.
+                self._wants_play = True
                 self._playing = True
-        self._ensure_stream()
 
     def mark_complete(self) -> None:
         """No more chunks are coming. Keep whatever was recorded."""
@@ -138,6 +150,7 @@ class ClipPlayer:
             stream = self._stream
             self._stream = None
             self._playing = False
+            self._wants_play = False
             self._paused = False
             if self._pcm.size == 0:
                 self._active = False
@@ -155,17 +168,22 @@ class ClipPlayer:
                 return
             self._paused = True
             self._playing = False
+            self._wants_play = False
 
     def resume(self) -> None:
-        """Continue, or start again from the beginning when the clip has finished."""
+        """Continue, or start again from the beginning when the clip has finished.
+
+        Marks the clip to play. The Qt playback timer opens the device.
+        """
         with self._lock:
             if not self._active:
                 return
             if self._finished_locked():
                 self._cursor = 0
             self._paused = False
-            self._playing = self._pcm.size > 0
-        self._ensure_stream()
+            self._wants_play = self._pcm.size > 0
+            self._playing = self._wants_play
+            self._output_failed = False
 
     def seek_by(self, seconds: float) -> None:
         with self._lock:
@@ -191,8 +209,10 @@ class ClipPlayer:
             self._stream = None
             self._active = False
             self._playing = False
+            self._wants_play = False
             self._paused = False
             self._complete = False
+            self._output_failed = False
             self._cursor = 0
             self._pcm = np.zeros(0, dtype=np.float32)
             self._cues = []
@@ -210,33 +230,46 @@ class ClipPlayer:
                 self._active
                 and not self._paused
                 and not finished
+                and self._pcm.size > 0
                 and self._cursor >= self._pcm.size
             )
-            playing = self._transport_playing_locked() and not starved
-            held = self._paused or (not self._playing and not starved and self._pcm.size > 0)
+            stream_alive = self._stream is not None and _stream_alive(self._stream)
+            starting = False
             dead = None
-            if self._stream is not None and not _stream_alive(self._stream):
-                dead = self._stream
-                self._stream = None
-            revive = (
-                dead is not None
-                and self._playing
+            if self._stream is not None and not stream_alive:
+                age = time.monotonic() - self._stream_started_at
+                if age < _STREAM_START_GRACE_SEC:
+                    starting = True
+                else:
+                    dead = self._stream
+                    self._stream = None
+            playing_out = self._transport_playing_locked() and stream_alive and not starved
+            waiting_for_device = (
+                self._wants_play
                 and not self._paused
                 and not finished
-                and self._pcm.size > 0
+                and not playing_out
+                and (
+                    self._pcm.size == 0
+                    or not stream_alive
+                    or starved
+                    or self._output_failed
+                    or starting
+                )
             )
+            buffering = self._active and waiting_for_device
             data = {
                 "active": self._active,
-                "playing": playing and dead is None,
-                "paused": self._active and not finished and not playing and held,
-                "buffering": self._active and not finished and not self._paused and (self._pcm.size == 0 or starved),
+                "playing": playing_out,
+                "paused": self._active and not finished and not playing_out and not buffering and (
+                    self._paused or not self._wants_play
+                ),
+                "buffering": buffering,
                 "finished": finished,
                 "position": position,
                 "duration": duration,
             }
         _close_stream(dead)
-        if revive:
-            self._ensure_stream()
         return data
 
     def advance(self, frames: int) -> None:
@@ -248,6 +281,7 @@ class ClipPlayer:
             self._cursor = min(self._pcm.size, self._cursor + frames)
             if self._complete and self._cursor >= self._pcm.size:
                 self._playing = False
+                self._wants_play = False
                 self._paused = False
 
     def _transport_playing_locked(self) -> bool:
@@ -259,6 +293,28 @@ class ClipPlayer:
         slack = max(1, int(self._rate * _END_SLACK_SEC))
         return self._cursor >= self._pcm.size - slack
 
+    def pump(self) -> None:
+        """Open or revive the output device. Call from the Qt thread only."""
+        with self._lock:
+            if not self._wants_output_locked():
+                return
+            self._playing = True
+        self._ensure_stream()
+
+    def output_ready(self) -> bool:
+        """True when a device stream is open for the current clip."""
+        with self._lock:
+            return self._stream is not None and self._playing and not self._output_failed
+
+    def _wants_output_locked(self) -> bool:
+        return (
+            self._active
+            and self._wants_play
+            and not self._paused
+            and not self._finished_locked()
+            and self._pcm.size > 0
+        )
+
     def _ensure_stream(self) -> None:
         if not self.available:
             return
@@ -268,6 +324,9 @@ class ClipPlayer:
                 return
             if self._stream is not None:
                 if _stream_alive(self._stream):
+                    return
+                age = time.monotonic() - self._stream_started_at
+                if age < _STREAM_START_GRACE_SEC:
                     return
                 dead = self._stream
                 self._stream = None
@@ -285,16 +344,17 @@ class ClipPlayer:
         except Exception:
             logger.warning("Could not open the speech playback stream.", exc_info=True)
             with self._lock:
-                if self._stream is None:
-                    self._playing = False
+                self._output_failed = True
             return
         with self._lock:
-            if not self._active:
+            if not self._active or not self._wants_play:
                 leftover = stream
                 stream = None
             else:
                 leftover = self._stream
                 self._stream = stream
+                self._stream_started_at = time.monotonic()
+                self._output_failed = False
                 stream = None
         _close_stream(leftover)
         _close_stream(stream)
@@ -312,6 +372,7 @@ class ClipPlayer:
                 self._cursor = end
             if self._complete and self._cursor >= self._pcm.size:
                 self._playing = False
+                self._wants_play = False
                 self._paused = False
 
 

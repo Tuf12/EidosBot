@@ -19,6 +19,7 @@ from eidos.models.meta_client import (
     DEFAULT_REASONING_EFFORT,
     META_CHAT_MODELS,
     META_REASONING_EFFORTS,
+    resolve_meta_model,
 )
 
 # Same starter ids as the desktop Models tab. Live catalogs are merged in on refresh.
@@ -134,8 +135,8 @@ def _apply_patch(cfg: Dict[str, Any], payload: Dict[str, Any]) -> None:
     _set_model(local, "vision_model", payload, "local_vision_model", "Local vision model")
     _set_model(cloud, "reasoning_model", payload, "chutes_reasoning_model", "Chutes chat model")
     _set_model(cloud, "vision_model", payload, "chutes_vision_model", "Chutes vision model")
-    _set_model(meta, "reasoning_model", payload, "meta_reasoning_model", "Meta chat model")
-    _set_model(meta, "vision_model", payload, "meta_vision_model", "Meta vision model")
+    _set_model(meta, "reasoning_model", payload, "meta_reasoning_model", "Meta chat model", meta=True)
+    _set_model(meta, "vision_model", payload, "meta_vision_model", "Meta vision model", meta=True)
 
     if "meta_reasoning_effort" in payload:
         effort = str(payload.get("meta_reasoning_effort") or "").strip().lower()
@@ -149,9 +150,13 @@ def _apply_patch(cfg: Dict[str, Any], payload: Dict[str, Any]) -> None:
     backend = _active_backend(preference, provider)
     target = {"local": local, "chutes": cloud, "meta": meta}[backend]
     if "reasoning_model" in payload:
-        target["reasoning_model"] = _model_id(payload.get("reasoning_model"), "Chat model")
+        target["reasoning_model"] = _model_id(
+            payload.get("reasoning_model"), "Chat model", meta=backend == "meta"
+        )
     if "vision_model" in payload:
-        target["vision_model"] = _model_id(payload.get("vision_model"), "Vision model")
+        target["vision_model"] = _model_id(
+            payload.get("vision_model"), "Vision model", meta=backend == "meta"
+        )
 
 
 def _set_model(
@@ -160,16 +165,19 @@ def _set_model(
     payload: Dict[str, Any],
     source: str,
     label: str,
+    meta: bool = False,
 ) -> None:
     if source not in payload:
         return
-    section[dest] = _model_id(payload.get(source), label)
+    section[dest] = _model_id(payload.get(source), label, meta=meta)
 
 
-def _model_id(value: Any, label: str) -> str:
+def _model_id(value: Any, label: str, meta: bool = False) -> str:
     text = str(value or "").strip()
     if not _MODEL_ID.match(text):
         raise ValueError(f"{label} must be a model id such as muse-spark-1.3")
+    if meta:
+        text = resolve_meta_model(text) or DEFAULT_META_MODEL
     return text
 
 
@@ -201,8 +209,8 @@ def _describe(agent: Any, *, refresh: bool, list_local: bool) -> Dict[str, Any]:
     local_vision = str(local.get("vision_model") or "")
     chutes_reasoning = str(cloud.get("reasoning_model") or "")
     chutes_vision = str(cloud.get("vision_model") or "")
-    meta_reasoning = str(meta.get("reasoning_model") or DEFAULT_META_MODEL)
-    meta_vision = str(meta.get("vision_model") or DEFAULT_META_MODEL)
+    meta_reasoning = resolve_meta_model(str(meta.get("reasoning_model") or "")) or DEFAULT_META_MODEL
+    meta_vision = resolve_meta_model(str(meta.get("vision_model") or "")) or DEFAULT_META_MODEL
     effort = str(meta.get("reasoning_effort") or DEFAULT_REASONING_EFFORT).strip().lower()
     if effort not in META_REASONING_EFFORTS:
         effort = DEFAULT_REASONING_EFFORT
@@ -258,7 +266,11 @@ def _describe(agent: Any, *, refresh: bool, list_local: bool) -> Dict[str, Any]:
             "vision_model": meta_vision,
             "reasoning_effort": effort,
             "efforts": list(META_REASONING_EFFORTS),
-            "models": _merge([meta_reasoning, meta_vision], META_CHAT_MODELS, meta_live),
+            "models": _merge(
+                [meta_reasoning, meta_vision],
+                META_CHAT_MODELS,
+                (resolve_meta_model(name) for name in meta_live),
+            ),
         },
     }
 

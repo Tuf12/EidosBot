@@ -38,6 +38,7 @@ from eidos.models.meta_client import (
     META_CHAT_MODELS,
     META_REASONING_EFFORTS,
     MetaClient,
+    resolve_meta_model,
 )
 from eidos.models.ollama_client import OllamaClient
 from eidos.ui.profile_onboarding_dialog import ProfileOnboardingDialog
@@ -325,8 +326,9 @@ class SettingsDialog(QDialog):
         self.combo_meta_reasoning.addItems(META_CHAT_MODELS)
         self.combo_meta_reasoning.setToolTip(
             "muse-spark-1.3 is the default for tool use. muse-wonder-1.0 is the stronger, "
-            "more expensive model for long desktop tasks. IDs ending in -contributor are "
-            "cheaper and may be used by Meta to train future models."
+            "more expensive model for long desktop tasks. muse-ember-1.1 is the faster, "
+            "lower-cost model for repeated work. Standard-mode ids are not used "
+            "to train Meta models."
         )
         meta_form.addRow("Reasoning Model:", self.combo_meta_reasoning)
 
@@ -339,7 +341,7 @@ class SettingsDialog(QDialog):
         self.combo_meta_effort.addItems(META_REASONING_EFFORTS)
         self.combo_meta_effort.setToolTip(
             "How long Muse thinks before it answers. high is a solid default. "
-            "max is only available on muse-wonder-1.0 and muse-spark-1.3."
+            "max is only available on muse-wonder-1.0, muse-spark-1.3, and muse-ember-1.1."
         )
         meta_form.addRow("Reasoning Effort:", self.combo_meta_effort)
 
@@ -384,6 +386,12 @@ class SettingsDialog(QDialog):
         safety_layout.addWidget(self.chk_confirm_shell)
 
         # Destructive explanation badge
+        self.chk_sudo_askpass = QCheckBox(
+            "After you approve sudo, prompt for your password locally (never sent to the AI)"
+        )
+        self.chk_sudo_askpass.setStyleSheet("color: #f8f8f2; font-size: 13px;")
+        safety_layout.addWidget(self.chk_sudo_askpass)
+
         desc_badge = QLabel(
             "🚨 <b>Level 3 (red alert):</b> Commands like <code>rm</code>, <code>dd</code>, "
             "<code>reboot</code>, and <code>sudo</code> <b>always</b> show a red approval dialog and "
@@ -843,8 +851,12 @@ class SettingsDialog(QDialog):
         meta_cfg = models_cfg.get("meta", {}) or {}
         self.edit_meta_key.setText(meta_cfg.get("api_key", ""))
         self.edit_meta_url.setText(meta_cfg.get("base_url", META_BASE_URL))
-        self.combo_meta_reasoning.setEditText(meta_cfg.get("reasoning_model", DEFAULT_META_MODEL))
-        self.combo_meta_vision.setEditText(meta_cfg.get("vision_model", DEFAULT_META_MODEL))
+        self.combo_meta_reasoning.setEditText(
+            resolve_meta_model(meta_cfg.get("reasoning_model")) or DEFAULT_META_MODEL
+        )
+        self.combo_meta_vision.setEditText(
+            resolve_meta_model(meta_cfg.get("vision_model")) or DEFAULT_META_MODEL
+        )
         effort = str(meta_cfg.get("reasoning_effort", DEFAULT_REASONING_EFFORT)).strip().lower()
         effort_idx = self.combo_meta_effort.findText(effort)
         self.combo_meta_effort.setCurrentIndex(effort_idx if effort_idx >= 0 else META_REASONING_EFFORTS.index(DEFAULT_REASONING_EFFORT))
@@ -853,6 +865,7 @@ class SettingsDialog(QDialog):
         safety_cfg = self.config.get("safety", {})
         self.chk_confirm_ui.setChecked(bool(safety_cfg.get("confirm_level_1_ui", False)))
         self.chk_confirm_shell.setChecked(bool(safety_cfg.get("confirm_level_2_shell", False)))
+        self.chk_sudo_askpass.setChecked(bool(safety_cfg.get("sudo_askpass_enabled", True)))
 
         # Voice
         voice_cfg = self.config.get("voice", {})
@@ -949,8 +962,12 @@ class SettingsDialog(QDialog):
             cfg["models"]["meta"] = {}
         cfg["models"]["meta"]["api_key"] = self.edit_meta_key.text().strip()
         cfg["models"]["meta"]["base_url"] = self.edit_meta_url.text().strip() or META_BASE_URL
-        cfg["models"]["meta"]["reasoning_model"] = self.combo_meta_reasoning.currentText().strip() or DEFAULT_META_MODEL
-        cfg["models"]["meta"]["vision_model"] = self.combo_meta_vision.currentText().strip() or DEFAULT_META_MODEL
+        cfg["models"]["meta"]["reasoning_model"] = (
+            resolve_meta_model(self.combo_meta_reasoning.currentText()) or DEFAULT_META_MODEL
+        )
+        cfg["models"]["meta"]["vision_model"] = (
+            resolve_meta_model(self.combo_meta_vision.currentText()) or DEFAULT_META_MODEL
+        )
         cfg["models"]["meta"]["reasoning_effort"] = self.combo_meta_effort.currentText().strip() or DEFAULT_REASONING_EFFORT
 
         # Safety
@@ -958,6 +975,7 @@ class SettingsDialog(QDialog):
             cfg["safety"] = {}
         cfg["safety"]["confirm_level_1_ui"] = self.chk_confirm_ui.isChecked()
         cfg["safety"]["confirm_level_2_shell"] = self.chk_confirm_shell.isChecked()
+        cfg["safety"]["sudo_askpass_enabled"] = self.chk_sudo_askpass.isChecked()
         cfg["safety"]["confirm_level_3_destructive"] = True  # Hard-locked
 
         # Voice
@@ -1074,8 +1092,9 @@ class SettingsDialog(QDialog):
     def _fill_meta_model_combos(self, models: List[str]) -> None:
         merged: List[str] = []
         for name in list(META_CHAT_MODELS) + list(models):
-            if name and name not in merged:
-                merged.append(name)
+            mapped = resolve_meta_model(name)
+            if mapped and mapped not in merged:
+                merged.append(mapped)
         curr_reasoning = self.combo_meta_reasoning.currentText().strip()
         curr_vision = self.combo_meta_vision.currentText().strip()
         self.combo_meta_reasoning.clear()
@@ -1186,7 +1205,7 @@ class SettingsDialog(QDialog):
         try:
             client = MetaClient(api_key=api_key, base_url=base_url)
             fetched = client.list_models()
-            chat_models = [m for m in fetched if m.startswith(("muse-spark", "muse-wonder"))]
+            chat_models = [m for m in fetched if m.startswith(("muse-spark", "muse-wonder", "muse-ember"))]
             self._fill_meta_model_combos(chat_models or fetched)
             if fetched:
                 shown = len(chat_models or fetched)

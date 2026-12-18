@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
 import { ChatMessage, SharedFile, WorkerTelemetry } from '../types/gateway';
 import { ThoughtAccordion } from './ThoughtAccordion';
+import { ActionAccordion } from './ActionAccordion';
 import { MarkdownRenderer, copyToClipboard, markdownToPlainText } from './MarkdownRenderer';
 import {
   Send,
@@ -324,6 +325,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setPinnedToBottom(true);
     scrollMessagesToBottom();
   }, [scrollMessagesToBottom]);
+
+  useEffect(() => {
+    if (stickToBottomRef.current) {
+      scrollMessagesToBottom();
+    }
+  }, [intercomOpen, intercomHeight, scrollMessagesToBottom]);
 
   const handleMessagesScroll = () => {
     const el = messagesContainerRef.current;
@@ -1256,7 +1263,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       : 'max-w-[calc(100%-2.75rem)] bg-[#282a36] border border-[#44475a] text-[#f8f8f2] rounded-tl-none shadow-md'
                   }`}
                 >
-                  {/* Collapsible Thoughts (for assistant messages) */}
+                  {/* Boxed Actions Dropdown */}
+                  {!isUser && (msg.actions?.length || 0) > 0 && (
+                    <ActionAccordion
+                      actions={msg.actions!}
+                      isStreaming={Boolean(msg.streaming && isThinking)}
+                    />
+                  )}
+
+                  {/* Live Reasoning Stream */}
                   {!isUser && allThoughts.length > 0 && (
                     <ThoughtAccordion
                       thoughts={allThoughts}
@@ -1265,28 +1280,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       isBuffering={isBuffering && playingMessageId === `${msg.id}:reasoning`}
                       onPlayAudio={onPlayAudio}
                       onStopAudio={onStopAudio}
+                      isStreaming={Boolean(msg.streaming && isThinking)}
                     />
-                  )}
-
-                  {!isUser && (msg.actions?.length || 0) > 0 && (
-                    <div className="mb-2 space-y-1">
-                      {msg.actions!.map((action, index) => (
-                        <div
-                          key={`${action.tool}-${index}`}
-                          className="rounded-lg border border-[#44475a] bg-[#1e1f29] px-2.5 py-1.5 text-[11px]"
-                        >
-                          <div className="font-semibold text-[#8be9fd]">{action.tool}</div>
-                          {action.arguments ? (
-                            <div className="text-[#6272a4] break-words whitespace-pre-wrap">{action.arguments}</div>
-                          ) : null}
-                          {action.result ? (
-                            <div className="mt-0.5 text-[#f8f8f2]/80 break-words whitespace-pre-wrap">{action.result}</div>
-                          ) : action.pending ? (
-                            <div className="italic text-[#6272a4]">Running…</div>
-                          ) : null}
-                        </div>
-                      ))}
-                    </div>
                   )}
 
                   {/* Message Body with Rich Markdown */}
@@ -1333,9 +1328,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         onStopAudio={onStopAudio}
                       />
                     ) : msg.streaming && isThinking ? (
-                      <span className="italic text-[#6272a4] animate-pulse">Deliberating response...</span>
-                    ) : allThoughts.length > 0 ? (
-                      <span className="italic text-[#6272a4]">Deliberation finished (no output message produced).</span>
+                      allThoughts.length > 0 ? null : (
+                        <span className="italic text-[#6272a4] animate-pulse">Deliberating response...</span>
+                      )
+                    ) : allThoughts.length > 0 && !cleanContent ? (
+                      null
                     ) : (
                       <span className="italic text-[#6272a4]">No response content.</span>
                     )}

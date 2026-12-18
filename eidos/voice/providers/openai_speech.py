@@ -97,6 +97,10 @@ class OpenAICompatibleTTSProvider(BaseTTSProvider):
         self._avail_cache = (is_ok, now)
         return is_ok
 
+    def refresh_availability(self) -> None:
+        """Drop the short health-probe cache before a live read-aloud."""
+        self._avail_cache = None
+
     @property
     def is_playing(self) -> bool:
         """Return True if Kokoro/OpenAI audio playback is actively playing sound."""
@@ -179,7 +183,9 @@ class OpenAICompatibleTTSProvider(BaseTTSProvider):
         voice: Optional[str] = None,
         speed: Optional[float] = None,
         pieces: Optional[List[str]] = None,
+        owner: Optional[str] = None,
     ) -> Iterator[str]:
+        del owner
         prepared = prepare_stream(
             text,
             voice=voice,

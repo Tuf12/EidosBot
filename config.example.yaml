@@ -13,7 +13,11 @@ models:
     vision_model: "batiai/gemma4-12b:q6"      # Loaded only when the reasoning model has no vision capability
     chat_model: "gpt-oss:20b"
     timeout_seconds: 120
-    num_ctx: 65536                  # Ollama context ceiling (64k); omit only to use the model default
+    num_ctx: 16384                  # Ollama context ceiling (16k); omit only to use the model default
+    # Ollama server residency caps (set in the Ollama server's environment, then restart Ollama):
+    #   OLLAMA_MAX_LOADED_MODELS=1  OLLAMA_NUM_PARALLEL=1  OLLAMA_KEEP_ALIVE=5m
+    # Host thermal brake (deliberate human decision, requires root; card TDP 180W):
+    #   sudo -A nvidia-smi -pl 120
 
   compute:
     idle_seconds: 900               # Background local LLM after 15m idle (300 = 5m)
@@ -29,12 +33,14 @@ models:
     timeout_seconds: 180
 
   # Meta Muse via Model API (https://api.meta.ai/v1). Key can also come from MODEL_API_KEY.
-  # Standard IDs are not used to train Meta models. *-contributor IDs are cheaper and may be.
+  # These Standard-mode IDs are not used to train Meta models.
+  # Contributor ids (muse-spark-*-contributor) were removed on 2026-12-16 and now 404.
   # muse-wonder-1.0 is the stronger model for long desktop tasks; muse-spark-1.3 is the default.
+  # muse-ember-1.1 is the lower-cost model for repeated work.
   meta:
     base_url: "https://api.meta.ai/v1"
     api_key: ""                       # Leave empty to use the MODEL_API_KEY environment variable
-    reasoning_model: "muse-spark-1.3" # muse-spark-1.3 | muse-wonder-1.0 | muse-spark-1.2 | muse-spark-1.1 | *-contributor
+    reasoning_model: "muse-spark-1.3" # muse-spark-1.3 | muse-wonder-1.0 | muse-ember-1.1 | muse-spark-1.2 | muse-spark-1.1
     vision_model: "muse-spark-1.3"    # Same Muse models accept images
     reasoning_effort: "high"          # minimal | low | medium | high | xhigh | max (max: wonder 1.0 and spark 1.3 only)
     timeout_seconds: 300
@@ -46,6 +52,7 @@ safety:
   confirm_level_1_ui: false        # Require confirmation before mouse clicks and typing
   confirm_level_2_shell: false     # When true, prompt before every host shell command; false = only Level 3 (red alert)
   confirm_level_3_destructive: true # ALWAYS TRUE (Cannot be disabled)
+  sudo_askpass_enabled: true       # After approving sudo, show a local password dialog (SUDO_ASKPASS); not sent to the model
 
   storage:
     allowlist_file: "~/.eidos/allowlist.json"
@@ -186,9 +193,9 @@ sandbox:
 
   # Security & Resource limits
   network_access: true                  # Set to false for strictly offline tasks
-  max_memory_mb: 4096                   # Memory limit via cgroups / ulimit
+  max_memory_mb: 16384                  # Parsed but NOT enforced as RLIMIT_AS (VA cap breaks CUDA/torch init); VRAM is governed separately
   max_execution_time_sec: 60.0          # Process timeout
-  allow_dev_gpu: true                   # Expose /dev/dri and NVIDIA devices for local compute
+  allow_dev_gpu: false                   # Expose /dev/dri and NVIDIA devices for local compute (default off; GPU work goes through the governor)
 
 browser:
   headless: true                 # Run Chromium silently in background without desktop windows

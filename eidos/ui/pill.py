@@ -471,6 +471,7 @@ class StatusPill(QWidget):
         self._attach_dir: str = str(Path.home())
         self._active_conv_id: str = ""
         self._intercom_mode: bool = False
+        self._floats_above: bool = True
 
         self._init_window()
         self._init_ui()
@@ -485,6 +486,26 @@ class StatusPill(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
+
+    def set_floats_above(self, enabled: bool) -> None:
+        """Keep the pill above other windows, or let a document window cover it.
+
+        Changing window flags hides the widget, so geometry is restored and the
+        pill is shown again when it was already visible.
+        """
+        if self._floats_above == enabled:
+            return
+        self._floats_above = enabled
+        flags = Qt.WindowType.FramelessWindowHint
+        if enabled:
+            flags |= Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
+        geometry = self.geometry()
+        was_visible = self.isVisible()
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setGeometry(geometry)
+        if was_visible and not self._minimized:
+            self.show()
 
     def _init_ui(self):
         # Outer container frame for rounded corners & shadow look

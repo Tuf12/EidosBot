@@ -570,9 +570,9 @@ Focusing a project job loads the integrations named on its brief.
 **Updated job concept (groups).** Resolve the skill and the integration by walking up from the job directory to the nearest `group.yaml`, then add any `skills:` and `integrations:` on the leaf brief. Both are loaded. The group file is not a second brief.
 
 - The integration `SKILL.md` is appended with the brief.
-- The client connects to that server, calls `tools/list`, and adds those schemas to the tool payload for subsequent steps.
+- Tool metadata and safety annotations are read from a persistent disk cache (`~/.eidos/cache/mcp_tools/<server>.json`) when valid; the client only connects to the server and calls `tools/list` on a cache miss, explicit refresh, or when `call_tool()` is actually invoked.
 - Tool names are `mcp__<server>__<tool>`, so `search` on Gmail cannot collide with `execute_shell` or with another server.
-- A server that publishes more than about 20 tools does not put every schema in the prompt. The skill body gets a name-and-one-line catalog, and the model calls them through `call_mcp_tool`.
+- Servers publishing up to about 20 tools inject their schemas directly into the tool payload. Servers publishing more than 20 tools keep a full name catalog in the prompt (name, one-line description, parameter names). Full schemas are preloaded for tools that have succeeded before, plus a few semantic matches; `call_mcp_tool` can call any catalog name immediately, and `search_mcp_tools` / `list_mcp_tools` unlock more schemas. See [SPEC_MCP_TOOL_RAG.md](specs/SPEC_MCP_TOOL_RAG.md).
 
 `focus_integration` is the path for "check my inbox" when no project job should open. It loads that one skill and that one server. `focus.yaml` gains an `integration_focus` field for this case. It stays empty while a project job is primary.
 

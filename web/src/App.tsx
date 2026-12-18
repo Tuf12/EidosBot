@@ -64,6 +64,30 @@ export function App() {
     onSendNotification: (title, opts) => sendNotificationRef.current?.(title, opts),
   });
 
+  const spokenMsgIdsRef = useRef<Set<string>>(new Set());
+  const retryMsgIdsRef = useRef<Set<string>>(new Set());
+  const retryUsedRef = useRef<Set<string>>(new Set());
+  const initialLoadedRef = useRef<boolean>(false);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+
+  const handleAutoSpeakFailed = (messageId: string) => {
+    if (!messageId) return;
+    if (retryUsedRef.current.has(messageId)) {
+      spokenMsgIdsRef.current.add(messageId);
+      retryMsgIdsRef.current.delete(messageId);
+      return;
+    }
+    spokenMsgIdsRef.current.delete(messageId);
+    retryMsgIdsRef.current.add(messageId);
+  };
+
+  const handlePlaybackStarted = (messageId: string) => {
+    if (!messageId) return;
+    retryMsgIdsRef.current.delete(messageId);
+    spokenMsgIdsRef.current.add(messageId);
+  };
+
   const {
     isPlaying,
     playbackActive,
@@ -86,7 +110,11 @@ export function App() {
     seekTo,
     armBackgroundPlayback,
     releaseBackgroundArm,
-  } = useAudioPlayback({ token });
+  } = useAudioPlayback({
+    token,
+    onAutoSpeakFailed: handleAutoSpeakFailed,
+    onPlaybackStarted: handlePlaybackStarted,
+  });
 
   const handleKill = () => {
     stopAudio();
@@ -98,14 +126,37 @@ export function App() {
     stopTask();
   };
 
-  const spokenMsgIdsRef = useRef<Set<string>>(new Set());
-  const initialLoadedRef = useRef<boolean>(false);
-
   // When switching conversations, reset so history of new conversation is seeded
   useEffect(() => {
     initialLoadedRef.current = false;
     spokenMsgIdsRef.current = new Set();
+    retryMsgIdsRef.current = new Set();
+    retryUsedRef.current = new Set();
   }, [conversationId]);
+
+  const retryFailedAutoSpeak = (force = false) => {
+    if (!force && !autoSpeak) return;
+    const pending = [...retryMsgIdsRef.current];
+    for (const id of pending) {
+      retryMsgIdsRef.current.delete(id);
+      retryUsedRef.current.add(id);
+      const message = messagesRef.current.find((item) => item.id === id);
+      if (!message || message.role !== 'assistant' || message.streaming || message.isHistorical || !message.content.trim()) {
+        spokenMsgIdsRef.current.add(id);
+        continue;
+      }
+      const result = queueText(message.content, message.id, undefined, true);
+      if (result === 'started' || result === 'queued' || result === 'skipped') {
+        spokenMsgIdsRef.current.add(id);
+      }
+    }
+  };
+
+  const handleToggleAutoSpeak = () => {
+    const enabling = !autoSpeak;
+    toggleAutoSpeak();
+    if (enabling) retryFailedAutoSpeak(true);
+  };
 
   // Auto-read finished assistant responses (Worker & Intercom queued sequentially)
   useEffect(() => {
@@ -116,7 +167,7 @@ export function App() {
     if (!initialLoadedRef.current) {
       initialLoadedRef.current = true;
       for (const m of messages) {
-        if (m.role === 'assistant' && m.id) {
+        if (m.role === 'assistant' && m.id && !m.streaming) {
           spokenMsgIdsRef.current.add(m.id);
         }
       }
@@ -129,12 +180,22 @@ export function App() {
       if (m.role !== 'assistant') continue;
       if (m.isHistorical || m.streaming) continue;
       if (!m.content.trim()) continue;
-      if (spokenMsgIdsRef.current.has(m.id)) continue;
+      if (spokenMsgIdsRef.current.has(m.id) || retryMsgIdsRef.current.has(m.id)) continue;
 
-      spokenMsgIdsRef.current.add(m.id);
-      queueText(m.content, m.id);
+      const result = queueText(m.content, m.id, undefined, true);
+      if (result === 'started' || result === 'queued' || result === 'skipped') {
+        spokenMsgIdsRef.current.add(m.id);
+      }
     }
   }, [messages, autoSpeak, queueText]);
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') retryFailedAutoSpeak();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [autoSpeak, queueText]);
 
   const thisChatBusy = Boolean(conversationId && runningConversationIds.includes(conversationId));
   const globalBusy = ['thinking', 'executing', 'perceiving'].includes(agentState.toLowerCase());
@@ -207,7 +268,7 @@ export function App() {
             playingMessageId={playingMessageId}
             isBuffering={isBuffering}
             autoSpeak={autoSpeak}
-            onToggleAutoSpeak={toggleAutoSpeak}
+            onToggleAutoSpeak={handleToggleAutoSpeak}
             onPlayAudio={playText}
             onStopAudio={stopAudio}
             onPauseAudio={pauseAudio}

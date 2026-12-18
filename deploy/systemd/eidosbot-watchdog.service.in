@@ -1,0 +1,23 @@
+[Unit]
+Description=EidosBot watchdog (relaunch the desktop app if it exits)
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+ExecStart=@ROOT@/scripts/eidos-watchdog.sh
+Restart=on-failure
+RestartSec=5
+KillMode=process
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=%h/.Xauthority
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus
+Environment=XDG_CURRENT_DESKTOP=X-Cinnamon
+Environment=DESKTOP_SESSION=cinnamon
+Environment=XDG_SESSION_TYPE=x11
+Environment=QT_QPA_PLATFORM=xcb
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:%h/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+[Install]
+WantedBy=default.target

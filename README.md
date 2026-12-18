@@ -43,6 +43,8 @@ Shell commands that stay inside `~/EidosWorkspace` run in Bubblewrap. The home d
 | 2 Host shell and MCP | Commands outside the sandbox, MCP tool calls | Allowed. Set `safety.confirm_level_2_shell` to prompt, with an optional “remember this command” allowlist |
 | 3 Destructive | `rm`, `sudo`, disk tools, shutdown, mass `chmod` | Always asks. Cannot be added to the allowlist |
 
+Approved `sudo` on the host can use a local **askpass** dialog (`safety.sudo_askpass_enabled`, default on): you enter your password on the desktop; it goes only to `sudo`, not to the chat or cloud model.
+
 Approvals, denials, and executions are appended to `~/.eidos/audit.log`. Profile writes ask for confirmation when `memory.confirm_profile_writes` is true.
 
 Sandboxed shell is a separate path: writes are limited to the configured workspace (and the active job folder), so those commands are allowed without a prompt. A command that must change the rest of the system runs on the host and is classified above.

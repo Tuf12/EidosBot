@@ -47,11 +47,24 @@ function sameMessage(left: ChatMessage | undefined, right: ChatMessage | undefin
   return !!left && !!right && left.role === right.role && sameText(left.content, right.content);
 }
 
-/** The reply that is still being written, if this turn already has one. */
-function openReply(messages: ChatMessage[]): ChatMessage | undefined {
+function isWorkerMessage(m?: ChatMessage): boolean {
+  return !!m && m.thread !== 'intercom';
+}
+
+/** The reply that is still being written for the worker thread, if this turn already has one. */
+function openWorkerReply(messages: ChatMessage[]): ChatMessage | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
-    if (message.role === 'assistant' && message.streaming) return message;
+    if (isWorkerMessage(message) && message.role === 'assistant' && message.streaming) return message;
+  }
+  return undefined;
+}
+
+/** The latest worker assistant message, ignoring out-of-band Intercom messages. */
+function lastWorkerAssistant(messages: ChatMessage[]): ChatMessage | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (isWorkerMessage(message) && message.role === 'assistant') return message;
   }
   return undefined;
 }
@@ -62,7 +75,7 @@ function openReply(messages: ChatMessage[]): ChatMessage | undefined {
  * leaves the existing user bubble and reply in place.
  */
 function beginLiveTurn(prev: ChatMessage[], goal: string, assistantId: string): ChatMessage[] {
-  const streaming = openReply(prev);
+  const streaming = openWorkerReply(prev);
   if (streaming) {
     const index = prev.indexOf(streaming);
     const userBefore = index > 0 ? prev[index - 1] : undefined;
@@ -70,8 +83,8 @@ function beginLiveTurn(prev: ChatMessage[], goal: string, assistantId: string): 
     if (alreadyThisTurn) return prev;
   }
 
-  const last = prev[prev.length - 1];
-  const needsUser = !!goal && !(last?.role === 'user' && sameText(last.content, goal));
+  const lastWorker = [...prev].reverse().find(isWorkerMessage);
+  const needsUser = !!goal && !(lastWorker?.role === 'user' && sameText(lastWorker.content, goal));
   const withUser = needsUser
     ? [
         ...prev,
@@ -80,11 +93,12 @@ function beginLiveTurn(prev: ChatMessage[], goal: string, assistantId: string): 
           role: 'user' as const,
           content: goal,
           timestamp: Date.now(),
+          thread: 'main' as const,
         },
       ]
     : prev;
 
-  if (openReply(withUser)) return withUser;
+  if (openWorkerReply(withUser)) return withUser;
   return [
     ...withUser,
     {
@@ -95,6 +109,7 @@ function beginLiveTurn(prev: ChatMessage[], goal: string, assistantId: string): 
       timestamp: Date.now(),
       streaming: true,
       isHistorical: false,
+      thread: 'main' as const,
     },
   ];
 }
@@ -105,8 +120,8 @@ function updateOpenReply(
   update: (message: ChatMessage) => ChatMessage,
   create: () => ChatMessage
 ): ChatMessage[] {
-  const streaming = openReply(prev);
-  const target = streaming || (prev[prev.length - 1]?.role === 'assistant' ? prev[prev.length - 1] : undefined);
+  const streaming = openWorkerReply(prev);
+  const target = streaming || lastWorkerAssistant(prev);
   if (!target) return [...prev, create()];
   const index = prev.lastIndexOf(target);
   return [...prev.slice(0, index), update(target), ...prev.slice(index + 1)];
@@ -115,27 +130,49 @@ function updateOpenReply(
 /**
  * Keep a live reply on screen when a rewind snapshot arrives after that reply started.
  * A different conversation replaces the thread outright.
- * The snapshot's copy of this turn is kept once; the live user bubble is not appended again.
+ * Preserves the live worker reply and any unsaved intercom turns.
  */
 function mergeHistoryWithLiveTail(loaded: ChatMessage[], prev: ChatMessage[]): ChatMessage[] {
   if (loaded.length === 0) return loaded;
-  const streamIdx = prev.findIndex((message) => message.streaming);
-  if (streamIdx === -1) return loaded;
-  const isSameThread = loaded.every((message, index) => sameMessage(prev[index], message));
-  if (!isSameThread) return loaded;
+  const streamingWorker = openWorkerReply(prev);
+  if (!streamingWorker) return loaded;
 
-  const liveTail = prev.slice(streamIdx).filter((live, offset) => !sameMessage(loaded[streamIdx + offset], live));
+  const streamIdx = prev.indexOf(streamingWorker);
   const before = streamIdx > 0 ? prev[streamIdx - 1] : undefined;
   const userAlreadySaved =
     !!before &&
     before.role === 'user' &&
-    loaded
-      .slice(Math.max(0, streamIdx - 1))
-      .some((saved) => saved.role === 'user' && sameText(saved.content, before.content));
-  if (before && before.role === 'user' && !userAlreadySaved) {
-    return [...loaded, before, ...liveTail];
+    loaded.some((saved) => saved.role === 'user' && sameText(saved.content, before.content));
+
+  const needsUser = before && before.role === 'user' && !userAlreadySaved;
+
+  // Preserve optimistic Intercom messages from local state not yet in loaded snapshot
+  const pendingIntercom = prev.filter(
+    (m) =>
+      m.thread === 'intercom' &&
+      !loaded.some((lm) => lm.id === m.id || (lm.role === m.role && sameText(lm.content, m.content)))
+  );
+
+  const alreadyInLoaded = loaded.some(
+    (lm) =>
+      lm.id === streamingWorker.id ||
+      (isWorkerMessage(lm) &&
+        lm.role === 'assistant' &&
+        sameText(lm.content, streamingWorker.content) &&
+        Boolean(streamingWorker.content.trim()))
+  );
+
+  const result = [...loaded];
+  if (!alreadyInLoaded) {
+    if (needsUser && before) {
+      result.push(before);
+    }
+    result.push(streamingWorker);
   }
-  return [...loaded, ...liveTail];
+  for (const pic of pendingIntercom) {
+    result.push(pic);
+  }
+  return result;
 }
 
 /** Coerce a shared-file payload into the shape the file list renders. */
@@ -332,7 +369,10 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
                 timestamp: m.timestamp || Date.now() - (data.messages.length - i) * 1000,
               }));
               // Preserve any live streaming tail so an active response is never wiped when syncing
-              return mergeHistoryWithLiveTail(loaded, prev);
+              const merged = mergeHistoryWithLiveTail(loaded, prev);
+              const streaming = openWorkerReply(merged);
+              currentAssistantMsgIdRef.current = streaming?.id || null;
+              return merged;
             });
           }
         }
@@ -480,6 +520,12 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
               // When transitioning to a terminal state (idle, error, killed),
               // clear streaming flag on all active messages so nothing gets stuck
               if (['idle', 'error', 'killed'].includes(data.state.toLowerCase())) {
+                // A terminal state for this chat wins over the running-id
+                // snapshot attached to the same event (captured while the
+                // stopped worker was still unwinding).
+                if (eventConv) {
+                  setRunningConversationIds((prev) => prev.filter((id) => id !== eventConv));
+                }
                 setMessages((prev) =>
                   prev.map((m) => {
                     if (m.streaming) {
@@ -508,13 +554,17 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
               conversationIdRef.current = data.conversation_id;
               setConversationId(data.conversation_id);
             }
-            currentAssistantMsgIdRef.current = null;
             if (Array.isArray(data.files)) {
               setSharedFiles(data.files.map(normalizeSharedFile));
             }
             if (Array.isArray(data.messages)) {
               const loaded = data.messages.map((m: any, i: number) => mapHistoryMessage(m, i));
-              setMessages((prev) => mergeHistoryWithLiveTail(loaded, prev));
+              setMessages((prev) => {
+                const merged = mergeHistoryWithLiveTail(loaded, prev);
+                const streaming = openWorkerReply(merged);
+                currentAssistantMsgIdRef.current = streaming?.id || null;
+                return merged;
+              });
               setRetryNotice(null);
             } else {
               loadHistory(true);
@@ -533,7 +583,12 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
             }
             if (Array.isArray(data.messages)) {
               const loaded = data.messages.map((m: any, i: number) => mapHistoryMessage(m, i));
-              setMessages((prev) => mergeHistoryWithLiveTail(loaded, prev));
+              setMessages((prev) => {
+                const merged = mergeHistoryWithLiveTail(loaded, prev);
+                const streaming = openWorkerReply(merged);
+                currentAssistantMsgIdRef.current = streaming?.id || null;
+                return merged;
+              });
             }
           } else if (ev === 'job_focus') {
             setJobFocus({
@@ -548,7 +603,7 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
             const newAssistantId = `msg_${Date.now()}`;
             setMessages((prev) => {
               const next = beginLiveTurn(prev, goal, newAssistantId);
-              const streaming = openReply(next);
+              const streaming = openWorkerReply(next);
               currentAssistantMsgIdRef.current = streaming?.id || null;
               return next;
             });
@@ -655,6 +710,9 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
               )
             );
           } else if (ev === 'task_finished') {
+            if (eventConv) {
+              setRunningConversationIds((prev) => prev.filter((id) => id !== eventConv));
+            }
             const failed = data.success === false;
             const record = failed ? (data.detail || data.summary || '').trim() : '';
             const headline = (data.headline || (!failed ? data.summary : '') || '').trim();
@@ -662,14 +720,14 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
               ? data.thoughts.map((item) => String(item)).filter(Boolean)
               : [];
             const incomingActions = normalizeActions(data.actions);
-            /** Close a streaming reply. A failed run keeps the written attempt as the message body. */
+            /** Close a streaming reply. Keep actions & thoughts accessible for user review. */
             const applyFinish = (message: ChatMessage): ChatMessage => {
               if (record) {
                 return {
                   ...message,
                   content: record,
-                  thoughts: [],
-                  actions: [],
+                  thoughts: message.thoughts?.length ? message.thoughts : incomingThoughts,
+                  actions: message.actions?.length ? message.actions : incomingActions,
                   streaming: false,
                   isHistorical: false,
                 };
@@ -687,22 +745,23 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
               };
             };
             setMessages((prev) => {
-              const streaming = openReply(prev);
+              const streaming = openWorkerReply(prev);
               if (streaming) {
                 const index = prev.lastIndexOf(streaming);
                 return [...prev.slice(0, index), applyFinish(streaming), ...prev.slice(index + 1)];
               }
-              const last = prev[prev.length - 1];
-              if (last && last.role === 'assistant') {
+              const last = lastWorkerAssistant(prev);
+              if (last) {
                 // A reply that already finished stays as it was sent. Stopping
                 // read-aloud, or a late cancel, must not replace that text.
                 if (!last.streaming && last.content.trim() && failed) return prev;
                 const finished = applyFinish(last);
                 if (sameText(last.content, finished.content) && !last.streaming) return prev;
-                return [...prev.slice(0, -1), finished];
+                const index = prev.lastIndexOf(last);
+                return [...prev.slice(0, index), finished, ...prev.slice(index + 1)];
               }
               const text = record || headline;
-              if (text && prev.some((message) => message.role === 'assistant' && sameText(message.content, text))) {
+              if (text && prev.some((message) => isWorkerMessage(message) && message.role === 'assistant' && sameText(message.content, text))) {
                 return prev;
               }
               if (record || headline || incomingThoughts.length || incomingActions.length) {
@@ -715,6 +774,7 @@ export function useEidosWS(options: UseEidosWSOptions = {}) {
                     thoughts: [],
                     actions: [],
                     timestamp: Date.now(),
+                    thread: 'main',
                   }),
                 ];
               }

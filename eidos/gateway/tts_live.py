@@ -24,7 +24,7 @@ WAIT_FOR_TEXT_SEC = 180
 MAX_TEXT_CHARS = 30000
 SESSION_TTL_SEC = 30 * 60
 
-SynthStream = Callable[[str, Optional[str], Optional[float]], Iterator[str]]
+SynthStream = Callable[..., Iterator[str]]
 
 
 def wav_header(sample_rate: int, channels: int, bits: int, data_bytes: int) -> bytes:
@@ -257,7 +257,7 @@ def run_live_session(session: LiveTtsSession, synthesize_stream: SynthStream) ->
 
         session.speech_start = 0.0
         cursor = 0.0
-        for wav_path in synthesize_stream(session.text, session.voice, session.speed):
+        for wav_path in synthesize_stream(session.text, session.voice, session.speed, session.id):
             if session.cancelled:
                 _cleanup_wav(wav_path)
                 return

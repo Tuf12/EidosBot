@@ -125,7 +125,10 @@ class IntercomSession:
                 logger.warning("Could not persist Intercom user message: %s", exc)
 
         messages = self.build_messages(clean_user, conversation_id)
-        response = self.model.chat(messages=messages)
+        if hasattr(self.model, "chat_background") and callable(getattr(self.model, "chat_background")):
+            response = self.model.chat_background(messages=messages)
+        else:
+            response = self.model.chat(messages=messages)
         raw_content = response.content or ""
 
         cleaned_reply, directives = self._extract_and_dispatch_steering(raw_content)

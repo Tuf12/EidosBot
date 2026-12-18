@@ -103,6 +103,7 @@ EidosBot classifies shell execution into two distinct execution modes:
 ### 3.2. Mode B: Host / Privileged Mode (Exceptions Only)
 - **Used For:** Commands that explicitly require global system changes (e.g. `apt install`, modifying system configuration, mounting external drives, or replacing files outside the sandbox after user review).
 - **Safety Policy:** **Strict Confirmation Required.** Passes through `Gatekeeper` and presents the PyQt6 confirmation dialog (or Telegram approval if remote).
+- **Sudo passwords:** After you approve a `sudo` command, EidosBot can invoke `~/.eidos/bin/eidos-sudo-askpass` via `SUDO_ASKPASS` (`safety.sudo_askpass_enabled`, default `true`). Your password is entered in a local dialog and passed only to `sudo` on stdout of the helper process — not stored in config, audit logs, or LLM tool arguments. Do not paste passwords into chat or use `sudo -S` from the agent.
 
 ---
 
@@ -189,7 +190,7 @@ sandbox:
 
   # Security & Resource limits
   network_access: true                  # Set to false for strictly offline tasks
-  max_memory_mb: 4096                   # Memory limit via cgroups / ulimit 
+  max_memory_mb: 16384                  # Parsed but not enforced as RLIMIT_AS (VA cap breaks CUDA/torch init); GPU VRAM is governed separately
   max_execution_time_sec: 60.0          # Process timeout
   allow_dev_gpu: true                   # Expose /dev/dri and NVIDIA devices for local compute
 ```

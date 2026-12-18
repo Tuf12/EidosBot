@@ -11,7 +11,7 @@ import requests
 from eidos.models.base import BaseModelClient, ModelResponse, ToolCall
 from eidos.models.inference_slot import gpu_inference_slot
 from eidos.models.inflight import InflightRequest, model_run_id
-from eidos.models.ollama_options import chat_generation_options
+from eidos.models.ollama_options import chat_generation_options, keep_alive_for_model
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +196,42 @@ class OllamaClient(BaseModelClient):
                 self._release_extra_vision_model()
                 return self._chat_unlocked(messages, tools, model_override)
 
+    @staticmethod
+    def _ollama_compatible_messages(
+        messages: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Translate OpenAI multimodal content parts into Ollama's shape.
+
+        Cloud callers may hand over ``image_url`` parts (native attachment
+        flow); Ollama wants the text joined into ``content`` and base64
+        payloads in a sibling ``images`` list. The caller's messages are not
+        mutated, so the agent loop can resend them unchanged next step.
+        """
+        converted: List[Dict[str, Any]] = []
+        for msg in messages or []:
+            if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+                converted.append(msg)
+                continue
+            copy = dict(msg)
+            texts: List[str] = []
+            images: List[str] = list(msg.get("images") or [])
+            for part in msg["content"]:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text":
+                    texts.append(str(part.get("text") or ""))
+                elif part.get("type") == "image_url":
+                    url = str((part.get("image_url") or {}).get("url") or "")
+                    if url.startswith("data:") and "," in url:
+                        images.append(url.split(",", 1)[1])
+            copy["content"] = "".join(texts)
+            if images:
+                copy["images"] = images
+            else:
+                copy.pop("images", None)
+            converted.append(copy)
+        return converted
+
     def _chat_unlocked(
         self,
         messages: List[Dict[str, Any]],
@@ -203,6 +239,7 @@ class OllamaClient(BaseModelClient):
         model_override: Optional[str] = None
     ) -> ModelResponse:
         model_name = model_override or self.reasoning_model
+        messages = self._ollama_compatible_messages(messages)
 
         # If Active Recall interceptor is configured, stream and intercept <recall> tags
         if self.recall_interceptor is not None:
@@ -222,6 +259,7 @@ class OllamaClient(BaseModelClient):
             "model": model_name,
             "messages": messages,
             "stream": False,
+            "keep_alive": keep_alive_for_model(model_name),
             "options": self.generation_options(),
         }
         if tools:
@@ -235,9 +273,10 @@ class OllamaClient(BaseModelClient):
         payload: Dict[str, Any],
         error_label: str = "Ollama",
     ) -> ModelResponse:
-        """POST a non-streaming chat call that Stop can close."""
+        """POST a non-streaming chat call that Stop can interrupt mid-body."""
         session = requests.Session()
         self._inflight.arm(session)
+        resp = None
         try:
             if self._inflight.cancelled():
                 return self._cancelled_response(model_name)
@@ -245,7 +284,9 @@ class OllamaClient(BaseModelClient):
                 f"{self.base_url}/api/chat",
                 json=payload,
                 timeout=self.timeout,
+                stream=True,
             )
+            self._inflight.bind(resp)
             if self._inflight.cancelled():
                 return self._cancelled_response(model_name)
             resp.raise_for_status()
@@ -262,7 +303,7 @@ class OllamaClient(BaseModelClient):
                 raw={"error": str(e)}
             )
         finally:
-            self._inflight.release(session=session)
+            self._inflight.release(session=session, response=resp)
             try:
                 session.close()
             except Exception:
@@ -302,7 +343,9 @@ class OllamaClient(BaseModelClient):
         payload = {
             "model": model_name,
             "messages": messages,
-            "stream": False
+            "stream": False,
+            "keep_alive": keep_alive_for_model(model_name),
+            "options": self.generation_options(),
         }
 
         return self._post_chat(model_name, payload, error_label="Ollama vision model")

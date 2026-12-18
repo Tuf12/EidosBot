@@ -20,7 +20,7 @@ from eidos.gateway.files import attachment_prompt
 from eidos.ui.allowlist_dialog import AllowlistManagerDialog
 from eidos.ui.attachments import (
     is_image_record,
-    observe_attached_images,
+    resolve_attachment_turn,
     save_chat_attachments,
 )
 from eidos.ui.conversations_dialog import ConversationsDialog
@@ -934,6 +934,8 @@ class UIController(QObject):
             self.pill.set_playback({"active": False})
             return
         try:
+            if hasattr(voice, "pump_playback"):
+                voice.pump_playback()
             self.pill.set_playback(voice.playback_snapshot())
         except Exception:
             logger.debug("Speech bar update failed", exc_info=True)
@@ -948,6 +950,8 @@ class UIController(QObject):
                 voice.pause_playback()
             else:
                 voice.resume_playback()
+                if hasattr(voice, "pump_playback"):
+                    voice.pump_playback()
         except Exception:
             logger.debug("Speech bar play/pause failed", exc_info=True)
 
@@ -1039,8 +1043,11 @@ class UIController(QObject):
                 return True
             return bool(self._agent_threads)
         cid = self._conversation_id()
-        if cid and getattr(loop, "conversation_is_running", lambda _cid: False)(cid):
-            return True
+        running_fn = getattr(loop, "conversation_is_running", None)
+        if cid and callable(running_fn):
+            # A stopped-then-detached run is finished in the loop even though
+            # its thread is still exiting; do not resurrect the Stop button.
+            return bool(running_fn(cid))
         thread = self._agent_threads.get(cid or "desktop")
         return thread is not None and thread.is_alive()
 
@@ -1151,24 +1158,31 @@ class UIController(QObject):
 
         def worker():
             prompt = base_prompt
+            image_parts: List[Dict[str, Any]] = []
             try:
                 if image_records:
                     try:
-                        notes = observe_attached_images(
+                        # Native multimodal when the router sends chat straight
+                        # to Meta/Chutes; otherwise this falls back to a
+                        # vision-notes description appended to the prompt.
+                        prompt, image_parts = resolve_attachment_turn(
                             getattr(self._agent_loop, "router", None),
-                            image_records,
+                            records,
                             user_text,
                         )
                     except Exception as exc:
                         logger.warning("Attached image viewing failed: %s", exc)
                         notes = f"Vision notes: could not view the attached photos ({exc})."
-                    if notes:
                         prompt = attachment_prompt(user_text, records, notes)
                         if any(not is_image_record(rec) for rec in records):
                             prompt += "\n\nRead the attached files from the paths above before you answer."
                     self.signal_chat_user_message.emit(prompt)
                     self.pill.signal_set_status.emit("thinking", f"Task: {status_line[:120]}")
-                res = self._agent_loop.run_task(prompt, conversation_id=conversation_id or None)
+                res = self._agent_loop.run_task(
+                    prompt,
+                    conversation_id=conversation_id or None,
+                    image_parts=image_parts or None,
+                )
                 summary = res.get("summary", "")
                 if res.get("busy"):
                     self.pill.signal_set_status.emit("idle", summary)
@@ -1227,7 +1241,11 @@ class UIController(QObject):
             target = self._conversation_id() or None if self._parallel_actions() else None
             self._agent_loop.cancel_task(target)
 
-        self.pill.set_status("executing", "Stopping task...")
+        # Free the pill immediately: the worker may still be unwinding (or
+        # detached if its call cannot be interrupted), but Stop must not
+        # leave the button active until the thread happens to exit.
+        self.pill.set_task_running(False)
+        self.pill.set_status("idle", "Task stopped.")
         self.signal_chat_assistant_message.emit("⏹ *Task stopped by user.*")
 
     @pyqtSlot(str)

@@ -1,13 +1,27 @@
 """Safe shell command execution engine with gatekeeper integration and kernel sandboxing."""
 
+import json
 import logging
 import os
+import re
+import signal
 import subprocess
 import time
 from typing import Any, Callable, Dict, List, Optional
 
+try:
+    import resource
+except ImportError:  # pragma: no cover - non-Unix fallback
+    resource = None  # type: ignore[assignment]
+
 from eidos.safety.gatekeeper import Gatekeeper
 from eidos.safety.risk_classifier import RiskClassifier, RiskLevel
+from eidos.safety.sudo_askpass import (
+    command_wants_sudo_askpass,
+    ensure_sudo_askpass_flag,
+    merge_sudo_askpass_for_command,
+)
+from eidos.models.gpu_governor import GpuAdmissionDenied, GpuGovernor, default_governor
 from eidos.sandbox.bwrap import BubblewrapSandbox
 from eidos.sandbox.shell_mode import ShellModeRequest, resolve_shell_sandboxed
 
@@ -17,18 +31,34 @@ logger = logging.getLogger(__name__)
 class ShellExecutor:
     """Executes shell commands with safety checks, timeout control, and kill switch awareness."""
 
+    # Commands that shape up as GPU work: foreground runs are admitted by the
+    # governor, background runs are denied outright (see execute()).
+    GPU_SHAPED_RE = re.compile(
+        r"torch|cuda|chatterbox|pasteit|nvidia|ollama|python.*clone",
+        re.IGNORECASE,
+    )
+    _DETACH_TOKEN_RE = re.compile(r"\b(?:nohup|setsid|disown|systemd-run)\b", re.IGNORECASE)
+    # Standalone shell "&" (not "&&", not ">&"): followed by end/`;`/`|`/`)`,
+    # by a quote-then-end (bash -c 'cmd &'), or by the next command word.
+    _INTERNAL_BG_RE = re.compile(r"(?<![&>])&(?![&>])\s*(?:[;|)\]]|['\"]?\s*$|\s+[A-Za-z_])")
+
     def __init__(
         self,
         gatekeeper: Optional[Gatekeeper] = None,
         default_timeout: float = 30.0,
         sandbox: Optional[BubblewrapSandbox] = None,
         sandbox_config: Optional[Dict[str, Any]] = None,
+        sudo_askpass_enabled: bool = True,
+        gpu_governor: Optional[GpuGovernor] = None,
     ):
         self.gatekeeper = gatekeeper or Gatekeeper()
         self.default_timeout = default_timeout
+        self.sudo_askpass_enabled = sudo_askpass_enabled
         self.stop_checker: Optional[Callable[[], bool]] = None
         self.sandbox: Optional[BubblewrapSandbox] = None
         self.sandbox_enabled: bool = False
+        self.max_memory_mb: Optional[int] = None
+        self._gpu_governor = gpu_governor
         self._init_sandbox(sandbox, sandbox_config)
 
     def _init_sandbox(
@@ -44,6 +74,28 @@ class ShellExecutor:
             return
 
         cfg = sandbox_config or {}
+        # Wire the previously-dead resource limits: config wins when present,
+        # an explicit per-call timeout in execute() still wins over both.
+        raw_timeout = cfg.get("max_execution_time_sec")
+        if raw_timeout is not None:
+            try:
+                parsed_timeout = float(raw_timeout)
+                if parsed_timeout > 0:
+                    self.default_timeout = parsed_timeout
+            except (TypeError, ValueError):
+                logger.warning("Ignoring invalid max_execution_time_sec=%r", raw_timeout)
+        raw_memory = cfg.get("max_memory_mb")
+        if raw_memory is not None:
+            try:
+                parsed_memory = int(float(raw_memory))
+                self.max_memory_mb = parsed_memory if parsed_memory > 0 else None
+            except (TypeError, ValueError):
+                logger.warning("Ignoring invalid max_memory_mb=%r", raw_memory)
+                self.max_memory_mb = None
+        if self._gpu_governor is None and isinstance(cfg.get("gpu_governor"), dict):
+            from eidos.models.gpu_governor import GpuThresholds
+
+            self._gpu_governor = GpuGovernor(thresholds=GpuThresholds.from_config(cfg["gpu_governor"]))
         self.default_workspace = os.path.abspath(
             os.path.expanduser(cfg.get("default_workspace", "~/EidosWorkspace"))
         )
@@ -55,7 +107,7 @@ class ShellExecutor:
                     workspace_dir=cfg.get("default_workspace", "~/EidosWorkspace"),
                     allow_network=cfg.get("network_access", True),
                     extra_writable=cfg.get("writable_paths"),
-                    allow_dev_gpu=cfg.get("allow_dev_gpu", True),
+                    allow_dev_gpu=cfg.get("allow_dev_gpu", False),
                 )
             else:
                 logger.warning("Sandbox enabled in configuration but bwrap is not available. Disabling sandbox.")
@@ -104,13 +156,138 @@ class ShellExecutor:
 
     @staticmethod
     def _is_background_command(command: str) -> bool:
-        """Return True when a shell command intentionally detaches into the background."""
+        """Return True when a shell command detaches into the background.
+
+        Covers a trailing ``&`` plus disguises that used to slip through the
+        foreground path and orphan grandchildren: detach tokens
+        (``nohup``/``setsid``/``disown``/``systemd-run``) anywhere, and internal
+        backgrounding such as ``bash -c 'cmd &'``, ``(cmd &)``, or ``cmd & next``.
+        """
         stripped = command.strip()
-        if not stripped.endswith("&"):
-            return False
-        if stripped.endswith("&&") or stripped.endswith("&>"):
-            return False
-        return True
+        if stripped.endswith("&") and not stripped.endswith("&&") and not stripped.endswith("&>"):
+            return True
+        if ShellExecutor._DETACH_TOKEN_RE.search(command):
+            return True
+        return bool(ShellExecutor._INTERNAL_BG_RE.search(command))
+
+    @classmethod
+    def _is_gpu_shaped(cls, command: str) -> bool:
+        return bool(cls.GPU_SHAPED_RE.search(command or ""))
+
+    def _get_gpu_governor(self) -> GpuGovernor:
+        if self._gpu_governor is None:
+            self._gpu_governor = default_governor()
+        return self._gpu_governor
+
+    @staticmethod
+    def _terminate_process_group(process: "subprocess.Popen", grace_sec: float = 5.0) -> None:
+        """SIGTERM the child's whole process group, then SIGKILL after grace.
+
+        Foreground children are started with ``start_new_session=True`` so the
+        pgid is the child pid; killing the group reaps grandchildren (the
+        Python/torch workers under a shell wrapper) instead of orphaning them.
+        """
+        pgid = process.pid
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.terminate()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=grace_sec)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError:
+            return
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=5)
+        except Exception:
+            pass
+
+    def _memory_limit_preexec(self) -> Optional[Callable[[], None]]:
+        """No-op: ``max_memory_mb`` is parsed but not enforced as RLIMIT_AS.
+
+        RLIMIT_AS caps virtual address space, not RAM. Torch/CUDA map
+        tens of GB of VA during init (driver mappings, thread stacks,
+        mmap'd model files), so any sane cap makes CUDA initialization
+        fail with a fake "out of memory" error — ComfyUI could not launch
+        at all. VRAM is bounded by the GPU governor and runaway jobs by
+        the execution timeout/process-group kill; a real RAM brake needs
+        cgroup ``MemoryMax`` (systemd-run scope), not RLIMIT_AS.
+        """
+        return None
+
+    @staticmethod
+    def _background_state_path() -> str:
+        override = os.environ.get("EIDOS_SHELL_BG_STATE")
+        if override:
+            return override
+        state_root = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        return os.path.join(state_root, "eidosbot", "shell_background.json")
+
+    def _register_background(self, process: "subprocess.Popen", command: str, sandboxed: bool) -> None:
+        """Persist background pid+pgid so stop/reap can find detached jobs."""
+        path = self._background_state_path()
+        try:
+            entries = self.registered_background()
+            entries.append({
+                "pid": process.pid,
+                "pgid": process.pid,
+                "command": command[:500],
+                "started": time.time(),
+                "sandboxed": bool(sandboxed),
+            })
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(entries, fh, indent=2)
+        except Exception:
+            logger.warning("Could not register background pid %s", process.pid, exc_info=True)
+
+    def registered_background(self) -> List[Dict[str, Any]]:
+        """Background jobs still registered (dead pids pruned on read)."""
+        path = self._background_state_path()
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                entries = json.load(fh)
+            if not isinstance(entries, list):
+                return []
+        except (OSError, ValueError):
+            return []
+        alive: List[Dict[str, Any]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            # The registered pid is the wrapper (bash/bwrap), which exits at
+            # once for `sleep N &`-style commands while the real job carries
+            # on in the same process group — so liveness is judged by pgid.
+            candidates = [entry.get("pgid"), entry.get("pid")]
+            for candidate in candidates:
+                if candidate is None:
+                    continue
+                try:
+                    os.killpg(int(candidate), 0)
+                    alive.append(entry)
+                    break
+                except PermissionError:
+                    alive.append(entry)
+                    break
+                except (ProcessLookupError, ValueError, TypeError, OSError):
+                    continue
+            else:
+                continue
+        return alive
 
     def _stop_requested(self) -> bool:
         """Return True when the user asked the running task to stop."""
@@ -121,6 +298,15 @@ class ShellExecutor:
             return bool(checker())
         except Exception:
             return False
+
+    def _prepare_host_command(self, command: str) -> tuple[str, Dict[str, str], bool]:
+        """Adjust command/env for sudo askpass. Returns (command, env, use_askpass_stdin)."""
+        use_askpass = self.sudo_askpass_enabled and command_wants_sudo_askpass(command)
+        env = merge_sudo_askpass_for_command(
+            command, os.environ, enabled=self.sudo_askpass_enabled
+        )
+        run_cmd = ensure_sudo_askpass_flag(command) if use_askpass else command
+        return run_cmd, env, use_askpass
 
     def _killed_process_result(
         self,
@@ -150,6 +336,61 @@ class ShellExecutor:
         }
 
     def execute(
+        self,
+        command: str,
+        cwd: Optional[str] = None,
+        timeout: Optional[float] = None,
+        sandboxed: bool = False,
+    ) -> Dict[str, Any]:
+        """GPU guard wrapper around _execute_inner (see plan P0-2/P1).
+
+        GPU-shaped background commands are denied outright; GPU-shaped
+        foreground commands must be admitted by the governor and fail closed
+        with a clear error when denied — never silently proceed.
+        """
+        cmd_clean = command.strip()
+        if self._is_gpu_shaped(cmd_clean):
+            if self._is_background_command(cmd_clean):
+                return {
+                    "success": False,
+                    "denied": True,
+                    "error": (
+                        "GPU-shaped background commands are denied: detached GPU work "
+                        "escapes timeout and VRAM admission control. Re-run in the "
+                        "foreground with an explicit timeout so the GPU governor can "
+                        "admit and bound it."
+                    ),
+                    "stdout": "",
+                    "stderr": "",
+                    "exit_code": -1,
+                    "duration_ms": 0.0,
+                    "command": cmd_clean,
+                    "sandboxed": sandboxed,
+                }
+            governor = self._get_gpu_governor()
+            label = f"shell:{cmd_clean[:80]}"
+            try:
+                governor.acquire(label)
+            except GpuAdmissionDenied as exc:
+                return {
+                    "success": False,
+                    "denied": True,
+                    "error": f"Execution denied by GPU governor: {exc}",
+                    "stdout": "",
+                    "stderr": "",
+                    "exit_code": -1,
+                    "duration_ms": 0.0,
+                    "command": cmd_clean,
+                    "sandboxed": sandboxed,
+                    "gpu_denied_reasons": list(getattr(exc, "reasons", [])),
+                }
+            try:
+                return self._execute_inner(command, cwd=cwd, timeout=timeout, sandboxed=sandboxed)
+            finally:
+                governor.release(label)
+        return self._execute_inner(command, cwd=cwd, timeout=timeout, sandboxed=sandboxed)
+
+    def _execute_inner(
         self,
         command: str,
         cwd: Optional[str] = None,
@@ -247,7 +488,9 @@ class ShellExecutor:
                         stderr=subprocess.DEVNULL,
                         stdin=subprocess.DEVNULL,
                         start_new_session=True,
+                        preexec_fn=self._memory_limit_preexec(),
                     )
+                    self._register_background(process, cmd_clean, sandboxed=True)
                     duration_ms = (time.time() - start_time) * 1000
                     return {
                         "success": True,
@@ -283,6 +526,8 @@ class ShellExecutor:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    start_new_session=True,
+                    preexec_fn=self._memory_limit_preexec(),
                 )
 
                 poll_interval = 0.05
@@ -295,8 +540,7 @@ class ShellExecutor:
                     killed = self.gatekeeper.kill_switch.is_triggered()
                     stopped = self._stop_requested()
                     if killed or stopped:
-                        process.kill()
-                        process.wait()
+                        self._terminate_process_group(process)
                         return self._killed_process_result(
                             command=cmd_clean,
                             start_time=start_time,
@@ -308,7 +552,7 @@ class ShellExecutor:
                     elapsed = time.time() - start_time
 
                 if process.poll() is None:
-                    process.kill()
+                    self._terminate_process_group(process)
                     stdout, stderr = process.communicate()
                     duration_ms = (time.time() - start_time) * 1000
                     return {
@@ -341,7 +585,7 @@ class ShellExecutor:
                 duration_ms = (time.time() - start_time) * 1000
                 if process and process.poll() is None:
                     try:
-                        process.kill()
+                        self._terminate_process_group(process)
                     except Exception:
                         pass
                 return {
@@ -381,19 +625,24 @@ class ShellExecutor:
 
         # Step 2: Execute command with process tracking on host
         start_time = time.time()
+        run_cmd, host_env, askpass_stdin = self._prepare_host_command(cmd_clean)
+        host_stdin = subprocess.DEVNULL if askpass_stdin else None
 
         if self._is_background_command(cmd_clean):
             try:
                 process = subprocess.Popen(
-                    cmd_clean,
+                    run_cmd,
                     shell=True,
                     cwd=work_dir,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
+                    stdin=host_stdin if askpass_stdin else subprocess.DEVNULL,
                     start_new_session=True,
                     executable="/bin/bash",
+                    env=host_env,
+                    preexec_fn=self._memory_limit_preexec(),
                 )
+                self._register_background(process, cmd_clean, sandboxed=False)
                 duration_ms = (time.time() - start_time) * 1000
                 return {
                     "success": True,
@@ -425,13 +674,17 @@ class ShellExecutor:
         process = None
         try:
             process = subprocess.Popen(
-                cmd_clean,
+                run_cmd,
                 shell=True,
                 cwd=work_dir,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                stdin=host_stdin,
                 text=True,
                 executable="/bin/bash",
+                env=host_env,
+                start_new_session=True,
+                preexec_fn=self._memory_limit_preexec(),
             )
 
             # Poll for completion or kill switch
@@ -445,8 +698,7 @@ class ShellExecutor:
                 killed = self.gatekeeper.kill_switch.is_triggered()
                 stopped = self._stop_requested()
                 if killed or stopped:
-                    process.kill()
-                    process.wait()
+                    self._terminate_process_group(process)
                     return self._killed_process_result(
                         command=cmd_clean,
                         start_time=start_time,
@@ -459,7 +711,7 @@ class ShellExecutor:
 
             if process.poll() is None:
                 # Timeout reached
-                process.kill()
+                self._terminate_process_group(process)
                 stdout, stderr = process.communicate()
                 duration_ms = (time.time() - start_time) * 1000
                 return {
@@ -492,7 +744,7 @@ class ShellExecutor:
             duration_ms = (time.time() - start_time) * 1000
             if process and process.poll() is None:
                 try:
-                    process.kill()
+                    self._terminate_process_group(process)
                 except Exception:
                     pass
             return {

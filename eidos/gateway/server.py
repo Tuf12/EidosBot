@@ -23,6 +23,13 @@ import uuid
 from aiohttp import web, WSMsgType
 
 from eidos.gateway.files import SharedFileRegistry, attachment_prompt, content_disposition, guess_mime
+from eidos.preview.documents import (
+    DocumentPreviewError,
+    document_page_count,
+    extract_document_text,
+    is_preview_document,
+    render_document_page,
+)
 from eidos.gateway.model_settings import apply_model_settings, describe_model_settings
 from eidos.gateway.llm_proxy import (
     handle_llm_health,
@@ -1300,14 +1307,31 @@ class RemoteGatewayServer:
         except Exception as e:
             return web.json_response({"ok": False, "error": str(e)}, status=500)
 
-    def _get_tts_provider(self):
+    def _tts_provider_object(self):
+        """The configured TTS engine, even when a cached health probe says it is down."""
         voice_mgr = getattr(self.agent_loop, "voice", None)
         if not voice_mgr:
             return None
-        tts = getattr(voice_mgr, "tts_provider", None) or getattr(voice_mgr, "tts", None)
+        return getattr(voice_mgr, "tts_provider", None) or getattr(voice_mgr, "tts", None)
+
+    def _get_tts_provider(self):
+        tts = self._tts_provider_object()
         if not tts or not getattr(tts, "is_available", False):
             return None
         return tts
+
+    def _cancel_live_tts_owner(self, owner: str) -> None:
+        """Stop only the Kokoro stream owned by this live web session."""
+        tts = self._tts_provider_object()
+        if tts is None or not owner:
+            return
+        cancel = getattr(tts, "cancel_synth_owner", None) or getattr(tts, "cancel_owner", None)
+        if not callable(cancel):
+            return
+        try:
+            cancel(owner)
+        except Exception:
+            logger.debug("Could not cancel live TTS for %s", owner, exc_info=True)
 
     def _get_stt_provider(self):
         voice_mgr = getattr(self.agent_loop, "voice", None)
@@ -1329,11 +1353,14 @@ class RemoteGatewayServer:
     def _kokoro_tts(self):
         return self._get_tts_provider()
 
-    def _stream_live_speech(self, text: str, voice: Optional[str], speed: Optional[float]):
-        tts = self._get_tts_provider()
+    def _stream_live_speech(self, text: str, voice: Optional[str], speed: Optional[float], owner: Optional[str] = None):
+        tts = self._tts_provider_object()
         if not tts:
             raise RuntimeError("TTS provider is not available on host")
-        return tts.synthesize_stream(text, voice=voice, speed=speed)
+        refresh = getattr(tts, "refresh_availability", None)
+        if callable(refresh):
+            refresh()
+        return tts.synthesize_stream(text, voice=voice, speed=speed, owner=owner)
 
     async def _handle_tts_live_post(self, request: web.Request) -> web.Response:
         """Attach reply text to a live playback session the phone already opened."""
@@ -1359,7 +1386,7 @@ class RemoteGatewayServer:
             except (TypeError, ValueError):
                 return web.json_response({"ok": False, "error": "Invalid speed"}, status=400)
         session = self.live_tts.get_or_create(session_id)
-        if self._get_tts_provider() is None:
+        if self._tts_provider_object() is None:
             session.fail("TTS provider is not available on host")
             return web.json_response({"ok": False, "error": "TTS provider is not available on host"}, status=503)
         title = " ".join(text.split())
@@ -1376,7 +1403,7 @@ class RemoteGatewayServer:
         session_id = request.match_info.get("session_id", "")
         if not valid_session_id(session_id):
             return web.json_response({"ok": False, "error": "Invalid session"}, status=400)
-        if self._get_tts_provider() is None:
+        if self._tts_provider_object() is None:
             session = self.live_tts.get_or_create(session_id)
             session.fail("TTS provider is not available on host")
             return web.json_response({"ok": False, "error": "TTS provider is not available on host"}, status=503)
@@ -1479,6 +1506,7 @@ class RemoteGatewayServer:
         session = self.live_tts.remove(session_id) if valid_session_id(session_id) else None
         if session is not None:
             session.cancel()
+            self._cancel_live_tts_owner(session_id)
         return web.json_response({"ok": True})
 
     async def _handle_voices(self, request: web.Request) -> web.Response:
@@ -1712,26 +1740,22 @@ class RemoteGatewayServer:
         download = request.query.get("download", "").lower() in ("1", "true", "yes")
         want_text = request.query.get("text", "").lower() in ("1", "true", "yes") or request.query.get("format") == "text"
         if want_text:
-            if path.suffix.lower() == ".pdf":
+            if is_preview_document(str(path), str(record.get("mime") or "")):
                 try:
-                    proc = await asyncio.create_subprocess_exec(
-                        "pdftotext", str(path), "-",
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
-                    if proc.returncode == 0 and stdout:
-                        extracted = stdout.decode("utf-8", errors="replace").strip()
-                        return web.Response(
-                            text=extracted,
-                            content_type="text/plain",
-                            charset="utf-8",
-                            headers={"Cache-Control": "no-cache"},
-                        )
-                    return web.json_response({"ok": False, "error": "Could not extract text from this PDF"}, status=422)
+                    extracted = await asyncio.to_thread(extract_document_text, path)
+                except DocumentPreviewError as exc:
+                    return web.json_response({"ok": False, "error": str(exc)}, status=422)
                 except Exception as exc:
-                    logger.debug("PDF text extraction failed for %s: %s", path, exc)
-                    return web.json_response({"ok": False, "error": f"PDF text extraction failed: {exc}"}, status=500)
+                    logger.debug("Document text extraction failed for %s: %s", path, exc)
+                    return web.json_response({"ok": False, "error": f"Could not read this document: {exc}"}, status=500)
+                if not extracted.strip():
+                    return web.json_response({"ok": False, "error": "Could not extract text from this document"}, status=422)
+                return web.Response(
+                    text=extracted,
+                    content_type="text/plain",
+                    charset="utf-8",
+                    headers={"Cache-Control": "no-cache"},
+                )
             else:
                 try:
                     content = await asyncio.to_thread(path.read_text, encoding="utf-8", errors="replace")
@@ -1758,6 +1782,60 @@ class RemoteGatewayServer:
         if mime and mime != "application/octet-stream":
             headers["Content-Type"] = mime
         return web.FileResponse(path, headers=headers)
+
+    def _open_shared_file(self, request: web.Request) -> tuple[Optional[web.Response], Optional[Path]]:
+        """Auth and resolve a shared file. The response is set when the request should stop."""
+        if not self._verify_auth(request):
+            return web.json_response({"ok": False, "error": "Unauthorized"}, status=401), None
+        file_id = request.match_info.get("file_id", "")
+        record = self.files.get(file_id)
+        path = self.files.resolve_path(file_id)
+        if not record or path is None:
+            return web.json_response({"ok": False, "error": "File not found"}, status=404), None
+        if not path.is_file():
+            return web.json_response({"ok": False, "error": "File is no longer on disk"}, status=404), None
+        if not is_preview_document(str(path), str(record.get("mime") or record.get("name") or "")):
+            return web.json_response({"ok": False, "error": "This file cannot be previewed as a document"}, status=415), None
+        return None, path
+
+    async def _handle_file_preview_info(self, request: web.Request) -> web.Response:
+        """Page count for a PDF, DOCX, or ODT preview."""
+        error, path = self._open_shared_file(request)
+        if error is not None or path is None:
+            return error or web.json_response({"ok": False, "error": "File not found"}, status=404)
+        try:
+            pages = await asyncio.to_thread(document_page_count, path)
+        except DocumentPreviewError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=422)
+        except Exception as exc:
+            logger.warning("Document preview failed for %s: %s", path, exc)
+            return web.json_response({"ok": False, "error": "Could not prepare this document preview"}, status=500)
+        return web.json_response({"ok": True, "pages": pages})
+
+    async def _handle_file_preview_page(self, request: web.Request) -> web.Response:
+        """One rendered page of a PDF, DOCX, or ODT file."""
+        error, path = self._open_shared_file(request)
+        if error is not None or path is None:
+            return error or web.json_response({"ok": False, "error": "File not found"}, status=404)
+        try:
+            page = int(request.match_info.get("page", "0"))
+        except ValueError:
+            return web.json_response({"ok": False, "error": "Invalid page"}, status=400)
+        try:
+            png = await asyncio.to_thread(render_document_page, path, page)
+        except DocumentPreviewError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=422)
+        except Exception as exc:
+            logger.warning("Document page render failed for %s page %s: %s", path, page, exc)
+            return web.json_response({"ok": False, "error": "Could not render this page"}, status=500)
+        return web.Response(
+            body=png,
+            content_type="image/png",
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     async def _handle_upload_files(self, request: web.Request) -> web.Response:
         """Accept files from the web app, save them, and start a task that can read them."""
@@ -1802,7 +1880,12 @@ class RemoteGatewayServer:
             return web.json_response({"ok": False, "error": "No file was uploaded"}, status=400)
 
         prompt = attachment_prompt(message, saved)
-        self.dispatch_task(prompt, speak_on_host=False)
+        self.dispatch_task(
+            prompt,
+            speak_on_host=False,
+            attachment_records=saved,
+            attachment_text=message,
+        )
         public = [{key: value for key, value in rec.items() if key != "already_shared"} for rec in saved]
         return web.json_response({"ok": True, "files": public, "prompt": prompt})
 
@@ -1898,8 +1981,16 @@ class RemoteGatewayServer:
         prompt: str,
         speak_on_host: bool = False,
         conversation_id: Optional[str] = None,
+        attachment_records: Optional[List[Dict[str, Any]]] = None,
+        attachment_text: str = "",
     ):
-        """Execute a user prompt asynchronously in the agent loop."""
+        """Execute a user prompt asynchronously in the agent loop.
+
+        Attachment uploads also pass their saved records: attached photos go
+        to the model natively when the router is on a Meta/Chutes cloud
+        model, or through the vision-notes fallback otherwise. Resolution
+        happens in the worker thread so the event loop never blocks on it.
+        """
         conv_id = (conversation_id or self._focus_conversation() or "").strip()
         self.current_task = prompt
         self._publish_activity("thinking", f"Task: {prompt}", conv_id)
@@ -1908,6 +1999,20 @@ class RemoteGatewayServer:
         def _run():
             called_loop = False
             try:
+                run_prompt = prompt
+                image_parts: List[Dict[str, Any]] = []
+                if attachment_records:
+                    try:
+                        from eidos.perception.image_input import resolve_attachment_turn
+
+                        run_prompt, image_parts = resolve_attachment_turn(
+                            getattr(self.agent_loop, "router", None),
+                            attachment_records,
+                            attachment_text,
+                        )
+                    except Exception as exc:
+                        logger.warning("Gateway attached image viewing failed: %s", exc)
+                        image_parts = []
                 # If agent_loop supports speak_summary, pass speak_on_host so remote tasks don't blare on host PC
                 run_task_fn = getattr(self.agent_loop, "run_task", None)
                 if callable(run_task_fn):
@@ -1921,7 +2026,9 @@ class RemoteGatewayServer:
                             kwargs["speak_summary"] = speak_on_host
                         if conv_id and ("conversation_id" in params or has_kwargs):
                             kwargs["conversation_id"] = conv_id
-                        res = run_task_fn(prompt, **kwargs) if kwargs else run_task_fn(prompt)
+                        if image_parts and ("image_parts" in params or has_kwargs):
+                            kwargs["image_parts"] = image_parts
+                        res = run_task_fn(run_prompt, **kwargs) if kwargs else run_task_fn(run_prompt)
                     except (ValueError, TypeError):
                         res = run_task_fn(prompt)
                     called_loop = True
@@ -2922,6 +3029,8 @@ class RemoteGatewayServer:
             self._app.router.add_post("/api/open_link", self._handle_open_link)
             self._app.router.add_get("/api/files", self._handle_list_files)
             self._app.router.add_post("/api/files", self._handle_upload_files)
+            self._app.router.add_get("/api/files/{file_id}/preview/{page:\\d+}", self._handle_file_preview_page)
+            self._app.router.add_get("/api/files/{file_id}/preview", self._handle_file_preview_info)
             self._app.router.add_get("/api/files/{file_id}", self._handle_get_file)
             self._app.router.add_post("/api/speak", self._handle_speak)
             self._app.router.add_post("/api/tts/live/{session_id}", self._handle_tts_live_post)

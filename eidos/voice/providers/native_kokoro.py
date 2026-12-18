@@ -87,13 +87,21 @@ class KokoroNativeProvider(BaseTTSProvider):
         voice: Optional[str] = None,
         speed: Optional[float] = None,
         pieces: Optional[List[str]] = None,
+        owner: Optional[str] = None,
     ) -> Iterator[str]:
         yield from self._tts.synthesize_stream(
             text=text,
             voice=voice,
             speed=speed,
             pieces=pieces,
+            owner=owner,
         )
+
+    def cancel_synth_owner(self, owner: str) -> None:
+        """Cancel a live web session without stopping a desktop utterance."""
+        cancel = getattr(self._tts, "cancel_owner", None)
+        if callable(cancel):
+            cancel(owner)
 
     def list_voices(self) -> List[Dict[str, Any]]:
         return catalog_voices()

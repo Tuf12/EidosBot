@@ -20,7 +20,9 @@ class ToolRegistry:
                 "name": "execute_shell",
                 "description": (
                     "Execute a bash shell command in the local Linux environment. "
-                    "Use this for deterministic file operations, reading logs, running scripts, and checking system status."
+                    "Use this for deterministic file operations, reading logs, running scripts, and checking system status. "
+                    "For `sudo` on the host (`sandboxed: false`), the human approves first; the desktop may prompt for a password "
+                    "locally — never put passwords in the command string or chat."
                 ),
                 "parameters": {
                     "type": "object",
@@ -1383,13 +1385,67 @@ class ToolRegistry:
                 },
             },
         },
+        "search_mcp_tools": {
+            "type": "function",
+            "function": {
+                "name": "search_mcp_tools",
+                "description": (
+                    "Search attached MCP servers by intent or keyword and unlock full parameter schemas for the next step. "
+                    "The system prompt already lists every tool name. Use this when you need the JSON schema for a tool "
+                    "that is not yet loaded, or when you are not sure which name matches the task."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Natural-language intent or tool keyword (e.g. 'create pull request', 'search unread emails').",
+                        },
+                        "server": {
+                            "type": "string",
+                            "description": "Optional MCP server name to restrict the search to (e.g. 'github', 'gmail').",
+                        },
+                        "top_k": {
+                            "type": "integer",
+                            "description": "Maximum number of matching tools to unlock (default 8, max 15).",
+                        },
+                    },
+                    "required": ["query"],
+                },
+            },
+        },
+        "list_mcp_tools": {
+            "type": "function",
+            "function": {
+                "name": "list_mcp_tools",
+                "description": (
+                    "List every tool on an attached MCP server (name, one-line description, parameter names). "
+                    "Pass unlock with tool names from that list to load their full JSON schemas for the next step."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": {
+                            "type": "string",
+                            "description": "Optional MCP server name. Omit to list every attached server.",
+                        },
+                        "unlock": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Tool names whose full parameter schemas should be loaded for the next step.",
+                        },
+                    },
+                },
+            },
+        },
         "call_mcp_tool": {
             "type": "function",
             "function": {
                 "name": "call_mcp_tool",
                 "description": (
-                    "Call an external tool from an attached MCP server when the server publishes more than 20 tools. "
-                    "Refer to the tool catalog in your system prompt for available tool names and parameter descriptions."
+                    "Call a tool on an attached MCP server by name. Use the tool catalog in the system prompt: "
+                    "every name is listed there with its parameter names. Prefer a loaded mcp__<server>__<tool> "
+                    "when that exact function is already in your tool list."
                 ),
                 "parameters": {
                     "type": "object",

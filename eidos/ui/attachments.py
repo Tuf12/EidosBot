@@ -2,8 +2,10 @@
 
 The web app already uploads into ``~/EidosWorkspace/inbox`` and tells the agent
 the saved path. The desktop composer uses the same inbox so a pasted photo or
-a chosen file is a normal file the agent can open. Photos are also sent through
-the vision model on the turn they arrive.
+a chosen file is a normal file the agent can open. Photo handling itself
+(native multimodal parts, vision-notes fallback) lives in
+``eidos.perception.image_input`` — Qt-free so the gateway can share it — and
+is re-exported here for the desktop callers that already import it.
 """
 
 from __future__ import annotations
@@ -15,35 +17,46 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from eidos.perception.image_input import (
+    IMAGE_SUFFIXES,
+    MAX_VIEWED_IMAGES,
+    build_native_image_parts,
+    image_data_uri,
+    image_file_to_jpeg_base64,
+    is_image_path,
+    is_image_record,
+    observe_attached_images,
+    resolve_attachment_turn,
+    supports_native_images,
+)
+
 logger = logging.getLogger(__name__)
 
 MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
 MAX_ATTACHMENTS = 8
-MAX_VIEWED_IMAGES = 4
 STAGING_DIR = Path.home() / ".eidos" / "attach-staging"
-IMAGE_SUFFIXES = {
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".gif",
-    ".webp",
-    ".bmp",
-    ".tif",
-    ".tiff",
-}
 
-
-def is_image_path(path: str) -> bool:
-    """True when the filename looks like a still image the vision model can open."""
-    return Path(path or "").suffix.lower() in IMAGE_SUFFIXES
-
-
-def is_image_record(record: Dict[str, Any]) -> bool:
-    """True when a shared-file record is a photo."""
-    mime = str(record.get("mime") or "")
-    if mime.startswith("image/") and mime != "image/svg+xml":
-        return True
-    return is_image_path(str(record.get("name") or record.get("path") or ""))
+__all__ = [
+    "IMAGE_SUFFIXES",
+    "MAX_ATTACHMENTS",
+    "MAX_ATTACHMENT_BYTES",
+    "MAX_VIEWED_IMAGES",
+    "STAGING_DIR",
+    "attached_image_paths",
+    "build_native_image_parts",
+    "discard_staged",
+    "image_data_uri",
+    "image_file_to_jpeg_base64",
+    "is_image_path",
+    "is_image_record",
+    "observe_attached_images",
+    "pasted_image_name",
+    "pending_from_path",
+    "resolve_attachment_turn",
+    "save_chat_attachments",
+    "staging_path",
+    "supports_native_images",
+]
 
 
 def pasted_image_name() -> str:
@@ -144,74 +157,3 @@ def attached_image_paths(text: str, limit: int = 4) -> List[str]:
         if len(found) >= limit:
             break
     return found
-
-
-def image_file_to_jpeg_base64(path: str) -> str:
-    """Resize a local image and return JPEG base64 for the vision model."""
-    from PIL import Image, ImageOps
-
-    from eidos.perception.screen import ScreenCapture
-
-    with Image.open(path) as raw:
-        image = ImageOps.exif_transpose(raw)
-        if image.mode != "RGB":
-            image = image.convert("RGB")
-        image.thumbnail((1280, 1280))
-        return ScreenCapture.to_base64(image, format="JPEG", quality=80)
-
-
-def observe_attached_images(
-    router: Any,
-    records: List[Dict[str, Any]],
-    user_text: str,
-) -> str:
-    """Look at attached photos and return notes the agent can reason from."""
-    images = [rec for rec in records if is_image_record(rec)]
-    if not images:
-        return ""
-    if router is None or not hasattr(router, "vision_chat"):
-        names = ", ".join(str(rec.get("name") or "image") for rec in images)
-        return (
-            "Vision notes: the photos were saved, but no vision model is available "
-            f"to look at them ({names})."
-        )
-
-    viewed = images[:MAX_VIEWED_IMAGES]
-    skipped = images[MAX_VIEWED_IMAGES:]
-    question = (user_text or "Describe this image in detail.").strip()[:1000]
-    notes: List[str] = []
-    for rec in viewed:
-        name = str(rec.get("name") or "image")
-        path = str(rec.get("path") or "")
-        try:
-            image_b64 = image_file_to_jpeg_base64(path)
-            response = router.vision_chat(
-                prompt=(
-                    "The user attached this image in the desktop chat. "
-                    "Describe what is visible so you can answer them: objects, people, "
-                    "readable text, layout, colors, and any data shown in the image. "
-                    f"User message: {question}"
-                ),
-                image_base64=image_b64,
-            )
-            text = (getattr(response, "content", "") or "").strip()
-            if not text or text.startswith("Error communicating"):
-                detail = text or "The vision model returned no description."
-                notes.append(f"{name}: could not view this image. {detail}")
-            else:
-                notes.append(f"{name}:\n{text[:1500]}")
-        except Exception as exc:
-            logger.warning("Could not view attached image %s: %s", path, exc)
-            notes.append(f"{name}: could not view this image ({exc}).")
-
-    lines = [
-        "What you can see in the attached photos:",
-        "These notes are your view of the photos. The file paths above are the originals.",
-        "",
-        "\n\n".join(notes),
-    ]
-    if skipped:
-        extra = ", ".join(str(rec.get("name") or "image") for rec in skipped)
-        lines.append("")
-        lines.append(f"Additional photos were saved but not opened in this turn: {extra}.")
-    return "\n".join(lines).strip()

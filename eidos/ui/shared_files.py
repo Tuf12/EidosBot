@@ -8,7 +8,7 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import Qt, QUrl, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import Qt, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from eidos.preview.documents import DocumentPreviewError, is_preview_document, prepare_pdf
 from eidos.ui.styles import GLOBAL_TOOLTIP_STYLE
 
 logger = logging.getLogger(__name__)
@@ -63,15 +64,15 @@ def file_kind_info(file_name: str, mime: str = "") -> Tuple[str, str]:
         return "📝", "markdown"
     if ext in (".py", ".ts", ".tsx", ".js", ".jsx", ".sh", ".sql", ".css", ".json", ".yaml", ".yml", ".toml", ".xml"):
         return "💻", "code"
-    if ext in (".pdf", ".txt", ".csv", ".log", ".rst") or mime.startswith("text/"):
+    if ext in (".pdf", ".docx", ".odt", ".txt", ".csv", ".log", ".rst") or is_preview_document(file_name, mime) or mime.startswith("text/"):
         return "📄", "document"
     return "📦", "file"
 
 
 def is_file_readable(file_path: str) -> bool:
-    """True if file is a readable text or markdown document."""
+    """True if file is a readable text, PDF, Word, or OpenDocument file."""
     ext = Path(file_path or "").suffix.lower()
-    return ext in TEXT_EXTENSIONS or ext == ".pdf"
+    return ext in TEXT_EXTENSIONS or ext in {".pdf", ".docx", ".odt"}
 
 
 def extract_file_speech_text(file_path: str, file_name: str, max_chars: int = 25000) -> str:
@@ -82,6 +83,17 @@ def extract_file_speech_text(file_path: str, file_name: str, max_chars: int = 25
     ext = p.suffix.lower()
     if ext in IMAGE_EXTENSIONS or ext in VIDEO_EXTENSIONS:
         return f"{file_name}. This is a media file."
+    if ext in {".pdf", ".docx", ".odt"}:
+        try:
+            from eidos.preview.documents import extract_document_text
+            raw = extract_document_text(p, max_chars=max_chars).strip()
+        except DocumentPreviewError as exc:
+            return f"Could not read {file_name}: {exc}"
+        except Exception as exc:
+            return f"Could not read {file_name}: {exc}"
+        if not raw:
+            return f"{file_name}. This file has no readable text."
+        return f"{file_name}.\n\n{raw}"
 
     try:
         raw = p.read_text(encoding="utf-8", errors="replace").strip()
@@ -183,8 +195,132 @@ class _PulloutResizeHandle(QFrame):
         super().mouseDoubleClickEvent(event)
 
 
+_LIVE_PREVIEW_THREADS: set[QThread] = set()
+
+
+class _OfficePrepareThread(QThread):
+    """Convert a DOCX or ODT to PDF off the UI thread."""
+
+    def __init__(self, source: str):
+        super().__init__()
+        self.source = source
+        self.pdf_path = ""
+        self.error = ""
+
+    def run(self):
+        try:
+            self.pdf_path = str(prepare_pdf(self.source))
+        except DocumentPreviewError as exc:
+            self.error = str(exc)
+        except Exception as exc:
+            logger.warning("Document preview conversion failed for %s: %s", self.source, exc)
+            self.error = "Could not convert this document for preview."
+
+
+class _DocumentPreview(QWidget):
+    """Scrollable PDF view. Word and OpenDocument files are converted first."""
+
+    def __init__(self, file_path: str, compact: bool = False, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._file_path = file_path
+        self._compact = compact
+        self._thread: Optional[_OfficePrepareThread] = None
+        self._doc = None
+        self._view = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self._status = QLabel("Preparing preview…")
+        self._status.setWordWrap(True)
+        self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._status.setStyleSheet("color: #6272a4; font-size: 12px; padding: 12px;")
+        layout.addWidget(self._status)
+
+        if compact:
+            self.setFixedHeight(280)
+        else:
+            self.setMinimumHeight(320)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        ext = Path(file_path).suffix.lower()
+        if ext == ".pdf":
+            self._status.setText("Opening preview…")
+            opener = QTimer(self)
+            opener.setSingleShot(True)
+            opener.timeout.connect(self._open_pdf_deferred)
+            opener.start(0)
+            self._pdf_open_timer = opener
+        elif ext in {".docx", ".odt"}:
+            self._status.setText("Converting document for preview…")
+            self._start_convert(file_path)
+        else:
+            self._status.setText("This file cannot be previewed.")
+
+    def _open_pdf_deferred(self) -> None:
+        self._show_pdf(self._file_path)
+
+    def _start_convert(self, file_path: str) -> None:
+        thread = _OfficePrepareThread(file_path)
+        self._thread = thread
+        _LIVE_PREVIEW_THREADS.add(thread)
+        thread.finished.connect(self._on_convert_finished)
+        thread.finished.connect(lambda: _LIVE_PREVIEW_THREADS.discard(thread))
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
+    @pyqtSlot()
+    def _on_convert_finished(self) -> None:
+        thread = self._thread
+        if thread is None:
+            return
+        if thread.error:
+            self._status.setText(thread.error)
+            self._status.setStyleSheet("color: #ff5555; font-size: 12px; padding: 12px;")
+            return
+        self._show_pdf(thread.pdf_path)
+
+    def _show_pdf(self, pdf_path: str) -> None:
+        from PyQt6.QtPdf import QPdfDocument
+        from PyQt6.QtPdfWidgets import QPdfView
+
+        doc = QPdfDocument(self)
+        err = doc.load(pdf_path)
+        if err != QPdfDocument.Error.None_ or doc.pageCount() <= 0:
+            detail = "This document has no pages." if err == QPdfDocument.Error.None_ else "Could not open this document."
+            self._status.setText(detail)
+            self._status.setStyleSheet("color: #ff5555; font-size: 12px; padding: 12px;")
+            doc.deleteLater()
+            return
+
+        view = QPdfView(self)
+        view.setDocument(doc)
+        view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        view.setPageMode(QPdfView.PageMode.SinglePage if self._compact else QPdfView.PageMode.MultiPage)
+        view.setPageSpacing(8)
+        view.setZoomMode(QPdfView.ZoomMode.FitToWidth)
+        view.setStyleSheet(
+            "QPdfView { background-color: #171821; border: 1px solid #44475a; border-radius: 8px; }"
+        )
+        self.layout().addWidget(view, stretch=1)
+        self._doc = doc
+        self._view = view
+        self._status.hide()
+        QTimer.singleShot(0, lambda: view.setZoomMode(QPdfView.ZoomMode.FitToWidth))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._view is not None:
+            self._view.setZoomMode(type(self._view).ZoomMode.FitToWidth)
+
+
 class ArtifactPreviewDialog(QDialog):
-    """Fully resizable modal preview dialog for viewing markdown, code, images, and text artifacts."""
+    """Resizable preview window for markdown, code, images, and documents.
+
+    This is a normal top-level window. It is not modal and does not stay above
+    the pill, so the pill can keep receiving input while the file is open.
+    """
 
     signal_replay_tts = pyqtSignal(str)
 
@@ -207,10 +343,12 @@ class ArtifactPreviewDialog(QDialog):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setWindowFlags(
             Qt.WindowType.Window
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowSystemMenuHint
             | Qt.WindowType.WindowMinMaxButtonsHint
             | Qt.WindowType.WindowCloseButtonHint
-            | Qt.WindowType.WindowStaysOnTopHint
         )
+        self.setWindowModality(Qt.WindowModality.NonModal)
         self.setStyleSheet(
             f"QDialog {{ background-color: #1e1f29; color: #f8f8f2; }}\n{GLOBAL_TOOLTIP_STYLE}"
         )
@@ -354,6 +492,9 @@ class ArtifactPreviewDialog(QDialog):
                 editor.setPlainText(f"Error reading file: {exc}")
             layout.addWidget(editor, stretch=1)
 
+        elif is_preview_document(file_path or name, mime):
+            layout.addWidget(_DocumentPreview(file_path, compact=False), stretch=1)
+
         else:
             fallback = QLabel(
                 f"Binary / media artifact ({mime or ext}).\n\n"
@@ -417,6 +558,7 @@ class SharedFilesPulloutWidget(QFrame):
         self._drawer_height: int = self.DEFAULT_HEIGHT
         self._drag_start_height: int = self.DEFAULT_HEIGHT
         self._pre_max_height: Optional[int] = None
+        self._open_previews: List[ArtifactPreviewDialog] = []
         self.setObjectName("SharedFilesPullout")
         self._init_ui()
 
@@ -844,6 +986,9 @@ class SharedFilesPulloutWidget(QFrame):
                 img_lbl.setStyleSheet("color: #ff5555; font-size: 11px;")
             layout.addWidget(img_lbl)
 
+        elif is_preview_document(file_path or name, mime):
+            layout.addWidget(_DocumentPreview(file_path, compact=True))
+
         else:
             fallback = QLabel(
                 f"Binary/media artifact ({mime or ext}). Click '📂' to launch in your default desktop viewer."
@@ -856,10 +1001,60 @@ class SharedFilesPulloutWidget(QFrame):
         self.signal_replay_tts.emit(text)
 
     def _preview_file(self, record: Dict[str, Any]):
+        """Open a detached preview without freezing or covering the pill.
+
+        exec() would make the dialog modal, so the pill ignores clicks until
+        the dialog closes. Parenting it to the pill also lets the always-on-top
+        pill stack above that window, which leaves the preview unreachable.
+        """
         self.signal_preview_file.emit(record)
-        dialog = ArtifactPreviewDialog(record, parent=self)
+        dialog = ArtifactPreviewDialog(record, parent=None)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         dialog.signal_replay_tts.connect(self.signal_replay_tts.emit)
-        dialog.exec()
+        dialog.finished.connect(lambda _code, opened=dialog: self._on_preview_closed(opened))
+        self._place_preview(dialog, len(self._open_previews))
+        self._open_previews.append(dialog)
+        self._set_pill_above(False)
+        dialog.show()
+        self._raise_preview(dialog)
+        QTimer.singleShot(0, lambda opened=dialog: self._raise_preview(opened))
+
+    def _place_preview(self, dialog: QDialog, slot: int) -> None:
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        width = min(860, max(450, area.width() - 48))
+        height = min(720, max(320, area.height() - 48))
+        dialog.resize(width, height)
+        nudge = 28 * (slot % 8)
+        x = area.center().x() - width // 2 + nudge
+        y = area.center().y() - height // 2 + nudge
+        dialog.move(
+            min(max(area.left(), x), area.right() - width + 1),
+            min(max(area.top(), y), area.bottom() - height + 1),
+        )
+
+    def _set_pill_above(self, above: bool) -> None:
+        window = self.window()
+        setter = getattr(window, "set_floats_above", None)
+        if callable(setter):
+            setter(above)
+
+    def _raise_preview(self, dialog: ArtifactPreviewDialog) -> None:
+        if dialog not in self._open_previews:
+            return
+        dialog.raise_()
+        dialog.activateWindow()
+        handle = dialog.windowHandle()
+        if handle is not None:
+            handle.requestActivate()
+
+    def _on_preview_closed(self, dialog: ArtifactPreviewDialog) -> None:
+        self._open_previews = [item for item in self._open_previews if item is not dialog]
+        dialog.deleteLater()
+        if not self._open_previews:
+            self._set_pill_above(True)
 
     def _copy_path(self, file_path: str, btn: QPushButton):
         clipboard = QApplication.clipboard()

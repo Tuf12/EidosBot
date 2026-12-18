@@ -3,6 +3,17 @@ import { useState, useRef, useCallback, useEffect } from 'react';
 interface UseAudioPlaybackOptions {
   token: string;
   defaultVoice?: string;
+  onAutoSpeakFailed?: (messageId: string) => void;
+  onPlaybackStarted?: (messageId: string) => void;
+}
+
+export type SpeechQueueResult = 'started' | 'queued' | 'skipped';
+
+interface SpeechRequest {
+  text: string;
+  messageId?: string;
+  voice?: string;
+  autoAttempt?: boolean;
 }
 
 interface LiveMeta {
@@ -69,7 +80,12 @@ function setPlaybackSessionType() {
   }
 }
 
-export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudioPlaybackOptions) {
+export function useAudioPlayback({
+  token,
+  defaultVoice = 'bm_george',
+  onAutoSpeakFailed,
+  onPlaybackStarted,
+}: UseAudioPlaybackOptions) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackActive, setPlaybackActive] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
@@ -100,8 +116,23 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
   const sttActiveRef = useRef(false);
   const playbackErrorRef = useRef<string | null>(null);
   const lastRequestRef = useRef<{ text: string; messageId?: string; voice?: string } | null>(null);
-  const pendingQueueRef = useRef<Array<{ text: string; messageId?: string; voice?: string }>>([]);
-  const startPlaybackRef = useRef<(text: string, messageId?: string, voice?: string) => void>(() => {});
+  const pendingQueueRef = useRef<SpeechRequest[]>([]);
+  const startPlaybackRef = useRef<
+    (text: string, messageId?: string, voice?: string, autoAttempt?: boolean) => void
+  >(() => {});
+  const onAutoSpeakFailedRef = useRef(onAutoSpeakFailed);
+  onAutoSpeakFailedRef.current = onAutoSpeakFailed;
+  const onPlaybackStartedRef = useRef(onPlaybackStarted);
+  onPlaybackStartedRef.current = onPlaybackStarted;
+  const sessionAutoRef = useRef<Map<string, { messageId?: string; auto: boolean }>>(new Map());
+  const reportAutoFailureRef = useRef<(sessionId: string | null) => void>(() => {});
+  reportAutoFailureRef.current = (sessionId) => {
+    if (!sessionId) return;
+    const meta = sessionAutoRef.current.get(sessionId);
+    if (!meta?.auto || !meta.messageId) return;
+    sessionAutoRef.current.delete(sessionId);
+    onAutoSpeakFailedRef.current?.(meta.messageId);
+  };
 
   const setBufferingState = useCallback((val: boolean) => {
     isBufferingRef.current = val;
@@ -117,7 +148,7 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
     if (sttActiveRef.current || (activeUtteranceRef.current && !isPausedRef.current)) return false;
     const next = pendingQueueRef.current.shift();
     if (!next) return false;
-    startPlaybackRef.current(next.text, next.messageId, next.voice);
+    startPlaybackRef.current(next.text, next.messageId, next.voice, next.autoAttempt);
     return true;
   }, []);
 
@@ -156,6 +187,7 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
       setBufferingState(false);
       setIsPlaying(true);
       setIsPaused(false);
+      if (messageIdRef.current) onPlaybackStartedRef.current?.(messageIdRef.current);
       publishMedia('playing');
     };
 
@@ -217,6 +249,7 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
           setIsPlaying(false);
           setIsPaused(true);
           setPlaybackErrorState('Could not resume audio. Tap Play to try again.');
+          reportAutoFailureRef.current(sid);
         });
         return;
       }
@@ -224,6 +257,7 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
       isPausedRef.current = true;
       setIsPlaying(false);
       setIsPaused(true);
+      reportAutoFailureRef.current(sid);
       if (!drainNextQueued()) {
         setPlaybackErrorState('Could not play audio. Tap Play to try again.');
       }
@@ -309,6 +343,7 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
           setPlaybackErrorState(meta.error);
           setBufferingState(false);
           stopPolling();
+          reportAutoFailureRef.current(id);
           drainNextQueued();
           return;
         }
@@ -367,7 +402,7 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
   }, []);
 
   const startNewPlayback = useCallback(
-    (text: string, messageId?: string, voice?: string) => {
+    (text: string, messageId?: string, voice?: string, autoAttempt = false) => {
       const clean = cleanSpeechText(text);
       if (!clean) return;
       if (voice) voiceRef.current = voice;
@@ -384,6 +419,7 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
       const id = crypto.randomUUID();
       sessionRef.current = id;
       messageIdRef.current = messageId || null;
+      sessionAutoRef.current.set(id, { messageId, auto: autoAttempt });
       lastRequestRef.current = { text, messageId, voice: voiceRef.current };
       isActualSpeechRef.current = true;
       activeUtteranceRef.current = true;
@@ -426,6 +462,7 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
             setIsPaused(true);
             setBufferingState(false);
             setPlaybackErrorState(err instanceof Error ? err.message : 'Could not reach voice server');
+            reportAutoFailureRef.current(id);
             drainNextQueued();
           }
         });
@@ -433,12 +470,15 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
       // 2. Play live stream from 0:00 (starts outputting audio as soon as sentence 1 is synthesized)
       audio.src = liveUrl(id, tokenRef.current);
       void audio.play().catch(() => {
+        if (sessionRef.current !== id) return;
         activeUtteranceRef.current = false;
         isPausedRef.current = true;
         setIsPlaying(false);
         setIsPaused(true);
         setBufferingState(false);
         setPlaybackErrorState('Playback was blocked. Tap Play to listen.');
+        reportAutoFailureRef.current(id);
+        drainNextQueued();
       });
 
       // 3. Poll for metadata and completion
@@ -450,9 +490,9 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
   startPlaybackRef.current = startNewPlayback;
 
   const queueText = useCallback(
-    (text: string, messageId?: string, voice?: string) => {
+    (text: string, messageId?: string, voice?: string, autoAttempt = false): SpeechQueueResult => {
       const clean = cleanSpeechText(text);
-      if (!clean) return;
+      if (!clean) return 'skipped';
       const audio = audioRef.current;
       const isBusy =
         sttActiveRef.current ||
@@ -462,14 +502,15 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
 
       if (isBusy) {
         if (messageId) {
-          if (messageId === messageIdRef.current) return;
-          if (pendingQueueRef.current.some((item) => item.messageId === messageId)) return;
+          if (messageId === messageIdRef.current) return 'queued';
+          if (pendingQueueRef.current.some((item) => item.messageId === messageId)) return 'queued';
         }
-        pendingQueueRef.current.push({ text, messageId, voice });
-        return;
+        pendingQueueRef.current.push({ text, messageId, voice, autoAttempt });
+        return 'queued';
       }
 
-      startNewPlayback(text, messageId, voice);
+      startNewPlayback(text, messageId, voice, autoAttempt);
+      return 'started';
     },
     [startNewPlayback]
   );
@@ -664,15 +705,14 @@ export function useAudioPlayback({ token, defaultVoice = 'bm_george' }: UseAudio
   }, [setBufferingState, setPlaybackErrorState]);
 
   const toggleAutoSpeak = useCallback(() => {
-    setAutoSpeak((prev) => {
-      const next = !prev;
-      localStorage.setItem('eidos_auto_speak', String(next));
-      if (next) {
-        setPlaybackSessionType();
-      }
-      return next;
-    });
-  }, []);
+    const next = !autoSpeak;
+    localStorage.setItem('eidos_auto_speak', String(next));
+    if (next) {
+      setPlaybackSessionType();
+      armBackgroundPlayback();
+    }
+    setAutoSpeak(next);
+  }, [autoSpeak, armBackgroundPlayback]);
 
   useEffect(() => {
     const onSeekBack = (details?: MediaSessionActionDetails) => seekBy(-(details?.seekOffset || SEEK_SEC));

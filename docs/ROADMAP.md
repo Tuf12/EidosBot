@@ -464,6 +464,7 @@ This roadmap defines the step-by-step implementation plan for **EidosBot**, from
 4. [x] **Gatekeeper:** `readOnlyHint` is Level 0, `destructiveHint` is Level 3, every other MCP call is Level 2 and allowlisted by server plus tool name.
 5. [x] **Memory:** episodes store `job_id` and `integration`. Vector recall stays inside the job. The entity graph may cross jobs on a shared entity without loading the other brief.
 6. [x] **OptimalX:** the existing in-repo bridge stays until OptimalX ships an MCP server. New apps are built outside this repo.
+7. [x] **Lazy MCP Tool Caching & Vector RAG:** persistent disk cache (`~/.eidos/cache/mcp_tools/<server>.json`) for lazy server spawning, `sqlite-vec` tool index (`~/.eidos/cache/mcp_tools.db`), zero-hop pre-retrieval, and `search_mcp_tools` dynamic schema unlocking. *(See [SPEC_MCP_TOOL_RAG.md](specs/SPEC_MCP_TOOL_RAG.md) and [PLAN_MCP_TOOL_RAG.md](plans/PLAN_MCP_TOOL_RAG.md).)*
 
 ---
 

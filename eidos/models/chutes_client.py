@@ -197,9 +197,10 @@ class ChutesClient(BaseModelClient):
             )
 
     def _post_openai_chat(self, model_name: str, payload: Dict[str, Any]) -> ModelResponse:
-        """POST a non-streaming chat call that Stop can close."""
+        """POST a non-streaming chat call that Stop can interrupt mid-body."""
         session = requests.Session()
         self._inflight.arm(session)
+        resp = None
         try:
             if self._inflight.cancelled():
                 return self._cancelled_response(model_name)
@@ -208,13 +209,15 @@ class ChutesClient(BaseModelClient):
                 headers=self._get_headers(),
                 json=payload,
                 timeout=self.timeout,
+                stream=True,
             )
+            self._inflight.bind(resp)
             if self._inflight.cancelled():
                 return self._cancelled_response(model_name)
             resp.raise_for_status()
             return self._parse_openai_response(resp.json(), model_name)
         finally:
-            self._inflight.release(session=session)
+            self._inflight.release(session=session, response=resp)
             try:
                 session.close()
             except Exception:
@@ -302,6 +305,9 @@ class ChutesClient(BaseModelClient):
         finally:
             self._inflight.release(response=resp)
             resp.close()
+
+        if self._inflight.cancelled():
+            return self._cancelled_response(model_name)
 
         accumulated_tool_calls: List[ToolCall] = []
         for idx in sorted(tool_call_deltas.keys()):

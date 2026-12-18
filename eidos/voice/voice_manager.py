@@ -274,29 +274,36 @@ class VoiceManager:
         """Speak a chat reply using progressive clips, queuing behind active TTS/STT unless interrupt=True."""
         return self.speech_stream.speak_text(text=text, voice=voice, speed=speed, interrupt=interrupt)
 
+    def _playback_session(self):
+        playback = getattr(self.tts_provider, "_playback", None) or getattr(self.tts, "_playback", None)
+        return getattr(playback, "session", None)
+
+    def pump_playback(self) -> None:
+        """Open the speech device on the calling thread. The pill calls this from Qt."""
+        session = self._playback_session()
+        pump = getattr(session, "pump", None)
+        if callable(pump):
+            pump()
+
     def playback_snapshot(self) -> dict:
         """Position and transport state for the desktop speech bar."""
-        playback = getattr(self.tts_provider, "_playback", None) or getattr(self.tts, "_playback", None)
-        session = getattr(playback, "session", None)
+        session = self._playback_session()
         if session is None:
             return {"active": False}
         return session.snapshot()
 
     def pause_playback(self) -> None:
-        playback = getattr(self.tts_provider, "_playback", None) or getattr(self.tts, "_playback", None)
-        session = getattr(playback, "session", None)
+        session = self._playback_session()
         if session is not None:
             session.pause()
 
     def resume_playback(self) -> None:
-        playback = getattr(self.tts_provider, "_playback", None) or getattr(self.tts, "_playback", None)
-        session = getattr(playback, "session", None)
+        session = self._playback_session()
         if session is not None:
             session.resume()
 
     def seek_playback(self, seconds: float) -> None:
-        playback = getattr(self.tts_provider, "_playback", None) or getattr(self.tts, "_playback", None)
-        session = getattr(playback, "session", None)
+        session = self._playback_session()
         if session is not None:
             session.seek_by(seconds)
 

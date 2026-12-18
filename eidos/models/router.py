@@ -55,6 +55,20 @@ class ModelRouter(BaseModelClient):
         """Select which configured cloud API cloud and auto modes call ('chutes' or 'meta')."""
         self.cloud_provider = (provider or "chutes").strip().lower()
 
+    def supports_native_images(self) -> bool:
+        """True when chat() goes straight to a configured Meta/Chutes model.
+
+        Those clients accept OpenAI ``image_url`` content parts in a chat
+        message, so attached photos can ride along in the agent's first
+        message and the model sees the pixels itself. Local and auto modes
+        keep the text-notes fallback: their reasoning call goes to Ollama,
+        which takes images through a separate payload field.
+        """
+        if self.preference != ProviderPreference.CLOUD:
+            return False
+        client, _name = self._configured_cloud()
+        return client is not None
+
     def parallel_actions_allowed(self) -> bool:
         """True when the selected provider is a cloud API.
 

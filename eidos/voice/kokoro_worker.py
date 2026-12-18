@@ -46,6 +46,7 @@ class KokoroWorkerClient:
         self._pending: list[dict] = []
         self._pending_lock = threading.Lock()
         self._active_stream_id: Optional[str] = None
+        self._active_owner: str = ""
         self._stream_chunks: list[dict] = []
         self._stream_done = threading.Event()
         self._stream_error: Optional[str] = None
@@ -102,9 +103,11 @@ class KokoroWorkerClient:
         speed: float,
         pieces: Optional[list[str]] = None,
         on_chunk: Optional[Callable[[dict], None]] = None,
+        owner: Optional[str] = None,
     ) -> Iterator[dict]:
         self.ensure_started()
         stream_id = f"eidos-{uuid.uuid4().hex[:12]}"
+        owner_token = owner or ""
         payload = {
             "cmd": "speak_stream",
             "streamId": stream_id,
@@ -119,39 +122,70 @@ class KokoroWorkerClient:
         with self._cmd_lock:
             with self._pending_lock:
                 self._active_stream_id = stream_id
+                self._active_owner = owner_token
                 self._stream_chunks = []
                 self._stream_error = None
                 self._stream_done.clear()
 
-            self._write(payload)
+            try:
+                self._write(payload)
 
-            while True:
+                while True:
+                    with self._pending_lock:
+                        if self._stream_chunks:
+                            chunk = self._stream_chunks.pop(0)
+                        elif self._stream_done.is_set():
+                            if self._stream_error:
+                                raise RuntimeError(self._stream_error)
+                            return
+                        else:
+                            chunk = None
+                    if chunk is None:
+                        time.sleep(0.01)
+                        continue
+                    if on_chunk:
+                        on_chunk(chunk)
+                    yield chunk
+            finally:
                 with self._pending_lock:
-                    if self._stream_chunks:
-                        chunk = self._stream_chunks.pop(0)
-                    elif self._stream_done.is_set():
-                        if self._stream_error:
-                            raise RuntimeError(self._stream_error)
-                        return
-                    else:
-                        chunk = None
-                if chunk is None:
-                    time.sleep(0.01)
-                    continue
-                if on_chunk:
-                    on_chunk(chunk)
-                yield chunk
+                    if self._active_stream_id == stream_id:
+                        self._active_stream_id = None
+                        self._active_owner = ""
 
     def cancel_stream(self) -> None:
-        if not self._proc or self._proc.poll() is not None:
-            return
-        stream_id = self._active_stream_id
-        try:
-            self._write({"cmd": "cancel", "streamId": stream_id or ""})
-        except Exception:
-            pass
+        """Stop whatever stream is in flight. Used when the user silences desktop speech."""
         with self._pending_lock:
+            stream_id = self._active_stream_id or ""
+            if not stream_id:
+                return
+        self._cancel_active(stream_id, owner=None)
+
+    def cancel_owner(self, owner: str) -> None:
+        """Stop synthesis only when this caller owns the in-flight stream."""
+        if not owner:
+            return
+        with self._pending_lock:
+            if self._active_owner != owner:
+                return
+            stream_id = self._active_stream_id or ""
+        self._cancel_active(stream_id, owner=owner)
+
+    def _cancel_active(self, stream_id: str, owner: Optional[str]) -> None:
+        # Write the cancel before unblocking the client. The next speak_stream
+        # waits on _cmd_lock until this stream returns, so it must land behind
+        # the cancel line rather than in front of it.
+        if self._proc and self._proc.poll() is None:
+            try:
+                self._write({"cmd": "cancel", "streamId": stream_id})
+            except Exception:
+                logger.debug("Could not cancel Kokoro stream %s", stream_id, exc_info=True)
+        with self._pending_lock:
+            if owner is not None and self._active_owner != owner:
+                return
+            if owner is None and self._active_stream_id not in ("", stream_id):
+                return
             self._stream_chunks = []
+            self._stream_error = None
             self._stream_done.set()
 
     def shutdown(self) -> None:
@@ -219,6 +253,8 @@ class KokoroWorkerClient:
             self._handle_message(msg)
         self._ready.clear()
         with self._pending_lock:
+            self._active_stream_id = None
+            self._active_owner = ""
             self._stream_done.set()
 
     def _handle_message(self, msg: dict) -> None:
@@ -238,10 +274,17 @@ class KokoroWorkerClient:
             return
 
         if event == "speak_done":
+            incoming = str(msg.get("streamId") or "")
             with self._pending_lock:
+                active = self._active_stream_id
+                if incoming and active and incoming != active:
+                    return
+                if incoming and not active:
+                    return
                 if msg.get("ok") is False:
                     self._stream_error = msg.get("error") or "TTS stream failed"
                 self._active_stream_id = None
+                self._active_owner = ""
                 self._stream_done.set()
             return
 

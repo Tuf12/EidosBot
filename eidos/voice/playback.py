@@ -113,10 +113,14 @@ class WavPlayback:
             self.session.append(pcm, sample_rate)
             self.session.mark_complete()
             if self.session.playing:
-                if blocking:
-                    return self._wait_session()
-                return True
-            # The device did not start. Keep the samples and try the one-shot player.
+                self.session.pump()
+                if self.session.output_ready():
+                    if blocking:
+                        return self._wait_session()
+                    return True
+            # The device did not start. Drop the clip so the UI timer does not
+            # play it later, and try the one-shot player.
+            self.session.halt()
         if self._try_sounddevice_pcm(pcm, sample_rate, blocking):
             return True
         return self._play_subprocess_from_pcm(pcm, sample_rate, blocking)
