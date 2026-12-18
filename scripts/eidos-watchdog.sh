@@ -26,12 +26,6 @@ CRASH_WINDOW_SEC="${EIDOS_WATCHDOG_CRASH_WINDOW_SEC:-600}"
 SETTLE_SEC="${EIDOS_WATCHDOG_LAUNCH_SETTLE_SEC:-8}"
 EXIT_SETTLE_SEC="${EIDOS_WATCHDOG_EXIT_SETTLE_SEC:-5}"
 BACKOFF_BASE_SEC="${EIDOS_WATCHDOG_BACKOFF_BASE_SEC:-8}"
-# GPU preflight thresholds (mirror eidos.models.gpu_governor defaults).
-GPU_MAX_VRAM_PCT="${EIDOS_WATCHDOG_GPU_MAX_VRAM_PCT:-85}"
-GPU_MIN_FREE_MB="${EIDOS_WATCHDOG_GPU_MIN_FREE_MB:-2048}"
-GPU_MAX_TEMP_C="${EIDOS_WATCHDOG_GPU_MAX_TEMP_C:-80}"
-GPU_MAX_POWER_PCT="${EIDOS_WATCHDOG_GPU_MAX_POWER_PCT:-90}"
-GPU_MAX_UTIL_PCT="${EIDOS_WATCHDOG_GPU_MAX_UTIL_PCT:-85}"
 
 log() {
   if [[ -f "$LOG" ]]; then
@@ -79,34 +73,6 @@ record_exit() {
     touch "$PAUSE"
     log "CRASH LOOP: ${count} crashes within ${CRASH_WINDOW_SEC}s; pausing relaunch until ${PAUSE} is removed"
   fi
-}
-
-# Prints a breach reason and returns 0 when the GPU is not fit to relaunch
-# into; prints nothing and returns 1 otherwise (including no nvidia-smi).
-gpu_breach_reason() {
-  command -v nvidia-smi >/dev/null 2>&1 || return 1
-  local row used total temp power util limit
-  row=$(nvidia-smi --query-gpu=memory.used,memory.total,temperature.gpu,power.draw,utilization.gpu,power.limit --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d ' ') || return 1
-  [[ -n "$row" ]] || return 1
-  IFS=',' read -r used total temp power util limit <<<"$row"
-  local reason
-  reason=$(awk -v used="$used" -v total="$total" -v temp="$temp" -v power="$power" \
-    -v util="$util" -v limit="$limit" \
-    -v maxpct="$GPU_MAX_VRAM_PCT" -v minfree="$GPU_MIN_FREE_MB" \
-    -v maxtemp="$GPU_MAX_TEMP_C" -v maxpower="$GPU_MAX_POWER_PCT" \
-    -v maxutil="$GPU_MAX_UTIL_PCT" '
-    BEGIN {
-      if (total+0 <= 0) exit 0
-      free = total - used
-      if (used/total*100 >= maxpct) printf "VRAM %d/%dMB >= %s%%", used, total, maxpct
-      else if (free < minfree) printf "free VRAM %dMB < %sMB", free, minfree
-      else if (temp+0 >= maxtemp) printf "temperature %dC >= %sC", temp, maxtemp
-      else if (limit+0 > 0 && power/limit*100 >= maxpower) printf "power %dW >= %s%% of %dW limit", power, maxpower, limit
-      else if (util+0 >= maxutil) printf "utilization %s%% >= %s%%", util, maxutil
-    }')
-  [[ -n "$reason" ]] || return 1
-  printf '%s\n' "$reason"
-  return 0
 }
 
 exec 9>"$LOCK"
@@ -232,12 +198,6 @@ while true; do
     if ((${#running[@]} > 0)) || port_listening; then
       continue
     fi
-  fi
-
-  if breach=$(gpu_breach_reason); then
-    log "GPU not fit to relaunch into (${breach}); waiting"
-    sleep 15
-    continue
   fi
 
   log "EidosBot is down; launching"

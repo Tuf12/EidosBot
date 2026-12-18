@@ -1,0 +1,13 @@
+[Unit]
+Description=EidosBot login watchdog (recover stuck greeter / start display manager)
+After=systemd-user-sessions.service display-manager.service
+Wants=display-manager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/eidosbot/eidos-login-watchdog.sh
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

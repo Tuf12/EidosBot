@@ -193,9 +193,9 @@ sandbox:
 
   # Security & Resource limits
   network_access: true                  # Set to false for strictly offline tasks
-  max_memory_mb: 16384                  # Parsed but NOT enforced as RLIMIT_AS (VA cap breaks CUDA/torch init); VRAM is governed separately
+  max_memory_mb: 16384                  # Parsed but NOT enforced as RLIMIT_AS (VA cap breaks CUDA/torch init)
   max_execution_time_sec: 60.0          # Process timeout
-  allow_dev_gpu: false                   # Expose /dev/dri and NVIDIA devices for local compute (default off; GPU work goes through the governor)
+  allow_dev_gpu: true                    # Expose /dev/dri and NVIDIA devices for local compute
 
 browser:
   headless: true                 # Run Chromium silently in background without desktop windows

@@ -5,14 +5,11 @@ exposing Ollama on the tailnet directly. Upstream is always the agent's configur
 local Ollama base URL (typically http://localhost:11434).
 """
 
-import asyncio
 import logging
 from typing import Awaitable, Callable, Optional
 
 import aiohttp
 from aiohttp import web
-
-from eidos.models.gpu_governor import GpuAdmissionDenied, default_governor
 
 logger = logging.getLogger(__name__)
 
@@ -108,29 +105,10 @@ async def handle_proxy_openai_chat(
 ) -> web.StreamResponse:
     if request.method != "POST":
         return web.json_response({"error": "Method not allowed"}, status=405)
-    # GPU admission: probe-check VRAM/temperature before forwarding.
-    # Concurrent GPU work is allowed while headroom passes; admission
-    # denies only near overload. The probe is blocking, so it runs in a
-    # thread; the lease is released after the forward.
-    governor = default_governor()
-    try:
-        await asyncio.to_thread(governor.acquire, "gateway-proxy")
-    except GpuAdmissionDenied as exc:
-        return web.json_response(
-            {
-                "error": "gpu_governor_denied",
-                "message": f"GPU admission denied: {exc}",
-                "reasons": list(getattr(exc, "reasons", [])),
-            },
-            status=503,
-        )
-    try:
-        return await _forward(
-            request,
-            upstream_base,
-            "/v1/chat/completions",
-            auth_check=auth_check,
-            timeout_seconds=600.0,
-        )
-    finally:
-        await asyncio.to_thread(governor.release, "gateway-proxy")
+    return await _forward(
+        request,
+        upstream_base,
+        "/v1/chat/completions",
+        auth_check=auth_check,
+        timeout_seconds=600.0,
+    )

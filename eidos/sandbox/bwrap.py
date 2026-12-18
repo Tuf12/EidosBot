@@ -25,7 +25,7 @@ class BubblewrapSandbox:
         workspace_dir: str = "~/EidosWorkspace",
         allow_network: bool = True,
         extra_writable: Optional[List[str]] = None,
-        allow_dev_gpu: bool = False,
+        allow_dev_gpu: bool = True,
         bwrap_bin: Optional[str] = None,
     ):
         self.workspace_dir = os.path.abspath(os.path.expanduser(workspace_dir))

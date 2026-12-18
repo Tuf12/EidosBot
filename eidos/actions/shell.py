@@ -21,7 +21,6 @@ from eidos.safety.sudo_askpass import (
     ensure_sudo_askpass_flag,
     merge_sudo_askpass_for_command,
 )
-from eidos.models.gpu_governor import GpuAdmissionDenied, GpuGovernor, default_governor
 from eidos.sandbox.bwrap import BubblewrapSandbox
 from eidos.sandbox.shell_mode import ShellModeRequest, resolve_shell_sandboxed
 
@@ -31,12 +30,6 @@ logger = logging.getLogger(__name__)
 class ShellExecutor:
     """Executes shell commands with safety checks, timeout control, and kill switch awareness."""
 
-    # Commands that shape up as GPU work: foreground runs are admitted by the
-    # governor, background runs are denied outright (see execute()).
-    GPU_SHAPED_RE = re.compile(
-        r"torch|cuda|chatterbox|pasteit|nvidia|ollama|python.*clone",
-        re.IGNORECASE,
-    )
     _DETACH_TOKEN_RE = re.compile(r"\b(?:nohup|setsid|disown|systemd-run)\b", re.IGNORECASE)
     # Standalone shell "&" (not "&&", not ">&"): followed by end/`;`/`|`/`)`,
     # by a quote-then-end (bash -c 'cmd &'), or by the next command word.
@@ -49,7 +42,6 @@ class ShellExecutor:
         sandbox: Optional[BubblewrapSandbox] = None,
         sandbox_config: Optional[Dict[str, Any]] = None,
         sudo_askpass_enabled: bool = True,
-        gpu_governor: Optional[GpuGovernor] = None,
     ):
         self.gatekeeper = gatekeeper or Gatekeeper()
         self.default_timeout = default_timeout
@@ -58,7 +50,6 @@ class ShellExecutor:
         self.sandbox: Optional[BubblewrapSandbox] = None
         self.sandbox_enabled: bool = False
         self.max_memory_mb: Optional[int] = None
-        self._gpu_governor = gpu_governor
         self._init_sandbox(sandbox, sandbox_config)
 
     def _init_sandbox(
@@ -92,10 +83,6 @@ class ShellExecutor:
             except (TypeError, ValueError):
                 logger.warning("Ignoring invalid max_memory_mb=%r", raw_memory)
                 self.max_memory_mb = None
-        if self._gpu_governor is None and isinstance(cfg.get("gpu_governor"), dict):
-            from eidos.models.gpu_governor import GpuThresholds
-
-            self._gpu_governor = GpuGovernor(thresholds=GpuThresholds.from_config(cfg["gpu_governor"]))
         self.default_workspace = os.path.abspath(
             os.path.expanduser(cfg.get("default_workspace", "~/EidosWorkspace"))
         )
@@ -107,7 +94,7 @@ class ShellExecutor:
                     workspace_dir=cfg.get("default_workspace", "~/EidosWorkspace"),
                     allow_network=cfg.get("network_access", True),
                     extra_writable=cfg.get("writable_paths"),
-                    allow_dev_gpu=cfg.get("allow_dev_gpu", False),
+                    allow_dev_gpu=cfg.get("allow_dev_gpu", True),
                 )
             else:
                 logger.warning("Sandbox enabled in configuration but bwrap is not available. Disabling sandbox.")
@@ -170,15 +157,6 @@ class ShellExecutor:
             return True
         return bool(ShellExecutor._INTERNAL_BG_RE.search(command))
 
-    @classmethod
-    def _is_gpu_shaped(cls, command: str) -> bool:
-        return bool(cls.GPU_SHAPED_RE.search(command or ""))
-
-    def _get_gpu_governor(self) -> GpuGovernor:
-        if self._gpu_governor is None:
-            self._gpu_governor = default_governor()
-        return self._gpu_governor
-
     @staticmethod
     def _terminate_process_group(process: "subprocess.Popen", grace_sec: float = 5.0) -> None:
         """SIGTERM the child's whole process group, then SIGKILL after grace.
@@ -221,9 +199,9 @@ class ShellExecutor:
         tens of GB of VA during init (driver mappings, thread stacks,
         mmap'd model files), so any sane cap makes CUDA initialization
         fail with a fake "out of memory" error — ComfyUI could not launch
-        at all. VRAM is bounded by the GPU governor and runaway jobs by
-        the execution timeout/process-group kill; a real RAM brake needs
-        cgroup ``MemoryMax`` (systemd-run scope), not RLIMIT_AS.
+        at all. Runaway jobs are bounded by the execution timeout and
+        process-group kill; a real RAM brake needs cgroup ``MemoryMax``
+        (systemd-run scope), not RLIMIT_AS.
         """
         return None
 
@@ -336,61 +314,6 @@ class ShellExecutor:
         }
 
     def execute(
-        self,
-        command: str,
-        cwd: Optional[str] = None,
-        timeout: Optional[float] = None,
-        sandboxed: bool = False,
-    ) -> Dict[str, Any]:
-        """GPU guard wrapper around _execute_inner (see plan P0-2/P1).
-
-        GPU-shaped background commands are denied outright; GPU-shaped
-        foreground commands must be admitted by the governor and fail closed
-        with a clear error when denied — never silently proceed.
-        """
-        cmd_clean = command.strip()
-        if self._is_gpu_shaped(cmd_clean):
-            if self._is_background_command(cmd_clean):
-                return {
-                    "success": False,
-                    "denied": True,
-                    "error": (
-                        "GPU-shaped background commands are denied: detached GPU work "
-                        "escapes timeout and VRAM admission control. Re-run in the "
-                        "foreground with an explicit timeout so the GPU governor can "
-                        "admit and bound it."
-                    ),
-                    "stdout": "",
-                    "stderr": "",
-                    "exit_code": -1,
-                    "duration_ms": 0.0,
-                    "command": cmd_clean,
-                    "sandboxed": sandboxed,
-                }
-            governor = self._get_gpu_governor()
-            label = f"shell:{cmd_clean[:80]}"
-            try:
-                governor.acquire(label)
-            except GpuAdmissionDenied as exc:
-                return {
-                    "success": False,
-                    "denied": True,
-                    "error": f"Execution denied by GPU governor: {exc}",
-                    "stdout": "",
-                    "stderr": "",
-                    "exit_code": -1,
-                    "duration_ms": 0.0,
-                    "command": cmd_clean,
-                    "sandboxed": sandboxed,
-                    "gpu_denied_reasons": list(getattr(exc, "reasons", [])),
-                }
-            try:
-                return self._execute_inner(command, cwd=cwd, timeout=timeout, sandboxed=sandboxed)
-            finally:
-                governor.release(label)
-        return self._execute_inner(command, cwd=cwd, timeout=timeout, sandboxed=sandboxed)
-
-    def _execute_inner(
         self,
         command: str,
         cwd: Optional[str] = None,
